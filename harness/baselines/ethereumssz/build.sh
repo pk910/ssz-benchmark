@@ -75,7 +75,9 @@ for seed in "${SEEDS[@]}"; do
     chmod +x "$OUT/$fork-$seed"
   done
 done
-rm -f "$OUT/gloas" "$OUT"/gloas-*
+if [ "$FORKS" = "fulu" ]; then
+  rm -f "$OUT/gloas" "$OUT"/gloas-*
+fi
 for fork in $FORKS; do
   ln -sf "$fork-${SEEDS[0]}" "$OUT/$fork"
 done
