@@ -845,12 +845,14 @@ func (r *runner) parseLeaf(name string) (leaf, bool) {
 // discover lists the leaves of the harness and calibrates them in one go:
 // every benchmark of
 // every package for one iteration, once per harness version.
-func (r *runner) discover(ctx context.Context, s *side, seed, jobDir string, logw func(string, ...any)) ([]leaf, map[string]int, error) {
+func (r *runner) discover(ctx context.Context, s *side, seed, jobDir string, only map[string]bool, logw func(string, ...any)) ([]leaf, map[string]int, error) {
 	var leaves []leaf
 	counts := map[string]int{}
 	pkgs := make([]string, 0, len(s.bins))
 	for pkg := range s.bins {
-		pkgs = append(pkgs, pkg)
+		if only == nil || only[pkg] {
+			pkgs = append(pkgs, pkg)
+		}
 	}
 	sort.Strings(pkgs)
 	for _, pkg := range pkgs {
@@ -948,19 +950,31 @@ func (r *runner) measure(ctx context.Context, j *job, head, base *side, jobDir s
 	if err != nil {
 		return 0, err
 	}
-	if len(leaves) == 0 {
-		// The first job of a harness version runs every benchmark once per
-		// package at the benchtime: that lists the leaves and calibrates
-		// them at once. The count of result lines so far is its progress.
+	// The packages the head built that have no leaves yet: all of them
+	// for the first job of a harness version, or a fork that an earlier
+	// commit of the library could not build (a library grows its forks
+	// over its history; the leaves of a package are listed when a build
+	// first has it).
+	missing := map[string]bool{}
+	for pkg := range head.bins {
+		missing[pkg] = true
+	}
+	for _, l := range leaves {
+		delete(missing, l.Pkg)
+	}
+	if len(missing) > 0 {
+		// Every benchmark of those packages runs once at the benchtime:
+		// that lists the leaves and calibrates them at once. The count of
+		// result lines so far is its progress.
 		r.setPhase(j, "discovering and calibrating")
 		found := 0
 		r.onResult = func() { found++; r.setPhase(j, fmt.Sprintf("discovering and calibrating: %d found", found)) }
-		var counts map[string]int
-		leaves, counts, err = r.discover(ctx, head, seed0, jobDir, logw)
+		newLeaves, counts, err := r.discover(ctx, head, seed0, jobDir, missing, logw)
 		r.onResult = nil
 		if err != nil {
 			return 0, fmt.Errorf("discover: %w", err)
 		}
+		leaves = append(leaves, newLeaves...)
 		if len(leaves) == 0 {
 			return 0, fmt.Errorf("no benchmarks found")
 		}
@@ -975,7 +989,7 @@ func (r *runner) measure(ctx context.Context, j *job, head, base *side, jobDir s
 		if err != nil {
 			return 0, err
 		}
-		for _, l := range leaves {
+		for _, l := range newLeaves {
 			if n := counts[l.key()]; n > 0 && known[l.key()] == 0 {
 				logw("calibrated %s: %d iterations", l.key(), n)
 				if err := r.store.setBenchIters(l, n); err != nil {

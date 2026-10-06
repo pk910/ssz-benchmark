@@ -1055,12 +1055,12 @@ func (w *webServer) apiNoise(rw http.ResponseWriter, req *http.Request) {
 //	curl -X POST localhost/admin/queue -d kind=noise
 //	curl -X POST localhost/admin/queue -d kind=release
 //	curl -X POST localhost/admin/queue -d kind=commit -d head=<ref> -d base=<ref> [-d priority=1]
-//	curl -X POST localhost/admin/queue -d kind=history -d subject=<library> [-d count=8] [-d priority=-1]
+//	curl -X POST localhost/admin/queue -d kind=history -d subject=<library> [-d count=8] [-d priority=-1] [-d force=1]
 //
 // A history request queues the newest commits of another library's main
 // branch (through its path gate, for a library kept in a client's
 // repository) that have no job with the current harness version yet,
-// oldest first, each on its own.
+// oldest first, each on its own; with force, those with one too.
 func (w *webServer) adminQueue(rw http.ResponseWriter, req *http.Request) {
 	host, _, _ := net.SplitHostPort(req.RemoteAddr)
 	if ip := net.ParseIP(host); req.Method != http.MethodPost || ip == nil || !ip.IsLoopback() {
@@ -1140,10 +1140,11 @@ func (w *webServer) queueHistory(rw http.ResponseWriter, req *http.Request) {
 		return
 	}
 	commits = commits[:min(count, len(commits))]
+	force := req.Form.Get("force") != ""
 	queued := 0
 	for i := len(commits) - 1; i >= 0; i-- {
 		c := commits[i]
-		if ok, err := w.db.targetJobExists(sub.Name, c.SHA, hash); err != nil || ok {
+		if ok, err := w.db.targetJobExists(sub.Name, c.SHA, hash); !force && (err != nil || ok) {
 			fmt.Fprintf(rw, "%s %s: has a job already\n", shortSHA(c.SHA), c.Title)
 			continue
 		}
