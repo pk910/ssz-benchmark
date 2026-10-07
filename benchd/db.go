@@ -499,7 +499,11 @@ func scanJob(row interface{ Scan(...any) error }) (*job, error) {
 // runner may take (unassigned, or assigned to it), commit jobs before idle
 // jobs, oldest first.
 func (s *store) nextQueued(runner string) (*job, error) {
-	j, err := scanJob(s.db.QueryRow(`SELECT `+jobColumns+` FROM jobs WHERE state = ? AND (runner = '' OR runner = ?) ORDER BY priority DESC, (kind = ?) DESC, id LIMIT 1`, stateQueued, runner, kindCommit))
+	// At equal priority a refinement run comes after every other job: it
+	// gives way to a waiting job anyway, and would be claimed again and
+	// again if it kept its place in front of one (a job queued at the
+	// priority a refinement run drops to).
+	j, err := scanJob(s.db.QueryRow(`SELECT `+jobColumns+` FROM jobs WHERE state = ? AND (runner = '' OR runner = ?) ORDER BY priority DESC, refinement ASC, (kind = ?) DESC, id LIMIT 1`, stateQueued, runner, kindCommit))
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
