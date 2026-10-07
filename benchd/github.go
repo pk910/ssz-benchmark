@@ -267,24 +267,132 @@ func (c *checkReporter) sync(ctx context.Context, j *job) {
 // on a pull request the database does not remember it for.
 const commentMarker = "<!-- sszbench: the benchmark comment, updated with every measured commit -->"
 
-// renderComment is the pull request's sticky comment: the check's title as
-// a heading, the latest measured job named and linked, then the check's
-// summary (the engine table, the per-object breakdown, the links to the
-// job and to the pull request's page).
+// renderPRComment is the pull request's sticky comment: the check's title
+// as a heading, the latest measured job named and linked, the engine table
+// of the check, and, folded, the same figures per operation across the
+// objects (the per-object breakdown of the check is on the job's page).
 func renderPRComment(j *job, results []result, nf noiseFloor, publicURL string) string {
 	link := ""
 	if publicURL != "" {
 		link = fmt.Sprintf("%s/#/job/%d", strings.TrimRight(publicURL, "/"), j.ID)
 	}
-	title, summary := renderCheck(j, results, nf, link, fmt.Sprintf("%d passes", j.Passes))
+	var own []result
+	for _, r := range results {
+		if !r.Baseline {
+			own = append(own, r)
+		}
+	}
+	pct := func(v float64) string { return fmt.Sprintf("%+.2f%%", v) }
+	engines := aggregate(own, nf, func(r result) string { return baseEngine(r.Engine) })
+	names := make([]string, 0, len(engines))
+	for name := range engines {
+		names = append(names, name)
+	}
+	sort.Slice(names, func(a, b int) bool { return rank(engineOrder, names[a]) < rank(engineOrder, names[b]) })
+	var titleParts []string
+	for _, name := range names {
+		titleParts = append(titleParts, name+" "+pct(engines[name].geomean()))
+	}
+	title := strings.Join(titleParts, " · ")
+	if title == "" {
+		title = "No results"
+	}
 	var sb strings.Builder
 	sb.WriteString(commentMarker + "\n")
-	fmt.Fprintf(&sb, "### Benchmark: %s\n\n", title)
+	fmt.Fprintf(&sb, "### Benchmark: %s (%d passes)\n\n", title, j.Passes)
 	if link != "" {
 		fmt.Fprintf(&sb, "Latest measured commit `%s`, [job #%d](%s). This comment is updated with every measured commit of the pull request.\n\n", shortSHA(j.HeadSHA), j.ID, link)
 	}
-	sb.WriteString(summary)
+	fmt.Fprintf(&sb, "`%s` against `%s` (%s)\n\n", shortSHA(j.HeadSHA), shortSHA(j.BaseSHA), j.BaseRef)
+	sb.WriteString("| Engine | geomean Δ | slower | faster | operations |\n|---|---:|---:|---:|---:|\n")
+	for _, name := range names {
+		e := engines[name]
+		fmt.Fprintf(&sb, "| %s | %s | %d | %d | %d |\n", name, pct(e.geomean()), e.slower, e.faster, e.n)
+	}
+	sb.WriteString("\nΔ is head against base in cycles of the measured thread (wall time for HashTreeRoot (async), the hash tree root with background workers): the median over the passes, each of which links both sides with another function layout. \"slower\" and \"faster\" count the operations whose median lies beyond the noise floor and beyond what the layouts alone did to this pair, with at least three quarters of the passes agreeing.\n")
+
+	// Per operation across the objects, one column group per engine.
+	byOp := aggregate(own, nf, func(r result) string { return baseEngine(r.Engine) + "|" + opLabel(r.Engine, r.Op) })
+	var ops []string
+	seen := map[string]bool{}
+	for _, r := range own {
+		if op := opLabel(r.Engine, r.Op); !seen[op] {
+			seen[op] = true
+			ops = append(ops, op)
+		}
+	}
+	sort.SliceStable(ops, func(a, b int) bool {
+		return rank(opOrder, strings.TrimSuffix(ops[a], " (async)")) < rank(opOrder, strings.TrimSuffix(ops[b], " (async)"))
+	})
+	if len(ops) > 0 {
+		sb.WriteString("\n<details><summary><b>Per operation</b> (geomean over the objects, with the slower and faster counts)</summary>\n\n| Operation |")
+		for _, name := range names {
+			fmt.Fprintf(&sb, " %s Δ | slower | faster |", name)
+		}
+		sb.WriteString("\n|---|")
+		for range names {
+			sb.WriteString("---:|---:|---:|")
+		}
+		sb.WriteString("\n")
+		for _, op := range ops {
+			fmt.Fprintf(&sb, "| %s |", op)
+			for _, name := range names {
+				if a := byOp[name+"|"+op]; a != nil {
+					fmt.Fprintf(&sb, " %s | %d | %d |", pct(a.geomean()), a.slower, a.faster)
+				} else {
+					sb.WriteString(" | | |")
+				}
+			}
+			sb.WriteString("\n")
+		}
+		sb.WriteString("\n</details>\n")
+	}
+	if link != "" {
+		fmt.Fprintf(&sb, "\n[Every operation per object, charts, every sample and the other SSZ libraries](%s) · [every measured commit of this pull request](%s#/pr/%d)\n", link, strings.TrimSuffix(link, fmt.Sprintf("#/job/%d", j.ID)), j.PR)
+	}
 	return truncate(sb.String(), 65000)
+}
+
+// aggregation is the geomean of head against base over a set of
+// operations, with the count of those marked slower and faster.
+type aggregation struct {
+	logs           []float64
+	slower, faster int
+	n              int
+}
+
+func (a *aggregation) geomean() float64 { return (math.Exp(mean(a.logs)) - 1) * 100 }
+
+// aggregate groups the results by key and folds each group as renderCheck
+// folds an engine.
+func aggregate(own []result, nf noiseFloor, key func(result) string) map[string]*aggregation {
+	floor := func(r result) float64 { return max(0.5, nf.PerLeaf[joinKey(r.Engine, r.Object, r.Op)]) }
+	out := map[string]*aggregation{}
+	for _, r := range own {
+		m, _, _ := checkMetric(r)
+		if m.Base <= 0 || m.Head <= 0 {
+			continue
+		}
+		a := out[key(r)]
+		if a == nil {
+			a = &aggregation{}
+			out[key(r)] = a
+		}
+		ratio := 1 + m.PMed/100
+		if m.PN == 0 || ratio <= 0 {
+			ratio = m.Head / m.Base
+		}
+		a.logs = append(a.logs, math.Log(ratio))
+		a.n++
+		if m.changed(floor(r)) {
+			if m.PMed > 0 {
+				a.slower++
+			} else {
+				a.faster++
+			}
+		}
+	}
+	return out
 }
 
 // syncComment creates or updates the pull request's sticky comment for a
