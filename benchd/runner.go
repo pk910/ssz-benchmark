@@ -1192,10 +1192,18 @@ func (r *runner) measure(ctx context.Context, j *job, head, base *side, jobDir s
 				// that version of the library cannot do: it leaves the job,
 				// and the group is measured again without it.
 				dropped := func(side string, err error) bool {
-					// Only a release is measured in part: a commit that
-					// fails an operation fails its job.
+					// A release, or any commit of another library, is measured
+					// in part: a version that cannot do an operation on an
+					// object (an older Grandine bounds its progressive lists
+					// below a mainnet state) leaves that operation out. A
+					// commit of the mirrored library that fails an operation
+					// fails its job: that is a defect under test.
 					var failed opsFailed
-					if j.Kind != kindRelease || !errors.As(err, &failed) {
+					partial := j.Kind == kindRelease
+					if sub := subjectByName(j.Subject); sub != nil && !sub.mirrored() {
+						partial = true
+					}
+					if !partial || !errors.As(err, &failed) {
 						return false
 					}
 					kept := g.leaves[:0:0]
