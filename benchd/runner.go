@@ -1179,6 +1179,11 @@ func (r *runner) measure(ctx context.Context, j *job, head, base *side, jobDir s
 			}
 			done := 0
 			for _, g := range groups {
+				// A group whose every operation was left out in an earlier
+				// pass has nothing to measure.
+				if len(g.leaves) == 0 {
+					continue
+				}
 				// A refinement run that is less than half through gives
 				// way to a job that waits: its commits were measured
 				// before, the waiting job's were not.
