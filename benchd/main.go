@@ -87,6 +87,7 @@ func main() {
 	flag.StringVar(&cfg.sandboxUser, "sandbox-user", os.Getenv("SANDBOX_USER"), "unprivileged user the builds and benchmark processes run as (env SANDBOX_USER); empty: as the daemon, and no fork is measured")
 	flag.StringVar(&cfg.approveLabel, "approve-label", "benchmark", "label that approves measuring a fork pull request at the head it is applied to (delivered by the GitHub webhook)")
 	flag.StringVar(&cfg.publicURL, "public-url", os.Getenv("PUBLIC_URL"), "public root of the web UI, used in links from GitHub (env PUBLIC_URL)")
+	renderComment := flag.Int64("render-pr-comment", 0, "print the pull request comment of this measured job and exit (nothing is sent)")
 	flag.StringVar(&cfg.ghAppID, "gh-app-id", os.Getenv("GH_APP_ID"), "GitHub App id for check runs (env GH_APP_ID); empty: no checks")
 	flag.StringVar(&cfg.ghInstallationID, "gh-installation-id", os.Getenv("GH_INSTALLATION_ID"), "installation id of the App on the repository (env GH_INSTALLATION_ID)")
 	flag.StringVar(&cfg.ghAppKey, "gh-app-key", os.Getenv("GH_APP_KEY"), "path of the App's private key (env GH_APP_KEY)")
@@ -154,6 +155,15 @@ func main() {
 	db, err := openDB(filepath.Join(cfg.dataDir, "benchd.db"))
 	if err != nil {
 		log.Fatal(err)
+	}
+	if *renderComment != 0 {
+		j, err := db.getJob(*renderComment)
+		if err != nil || j == nil {
+			log.Fatalf("job %d: %v", *renderComment, err)
+		}
+		results, _ := db.resultsFor(j.ID)
+		os.Stdout.WriteString(renderPRComment(j, results, db.noiseFloor(cfg.name), cfg.publicURL))
+		return
 	}
 	sched := &scheduler{cfg: cfg, db: db, git: git, prs: newPRCache(cfg.github, cfg.token), ready: make(chan struct{})}
 	sched.prs.store = db

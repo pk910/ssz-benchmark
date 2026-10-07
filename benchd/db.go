@@ -286,6 +286,12 @@ func openDB(path string) (*store, error) {
 			digest TEXT NOT NULL,
 			final INTEGER NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS pr_comments (
+			pr INTEGER PRIMARY KEY,
+			comment_id INTEGER NOT NULL,
+			digest TEXT NOT NULL,
+			job_id INTEGER NOT NULL
+		)`,
 		`CREATE TABLE IF NOT EXISTS pr_approvals (
 			pr INTEGER NOT NULL,
 			head_sha TEXT NOT NULL,
@@ -764,6 +770,22 @@ func (s *store) jobCheck(jobID int64) (checkID int64, digest string, final bool,
 func (s *store) setJobCheck(jobID, checkID int64, digest string, final bool) error {
 	_, err := s.db.Exec(`INSERT INTO job_checks(job_id, check_id, digest, final) VALUES(?, ?, ?, ?)
 		ON CONFLICT(job_id) DO UPDATE SET check_id = excluded.check_id, digest = excluded.digest, final = excluded.final`, jobID, checkID, digest, final)
+	return err
+}
+
+// prComment is the sticky benchmark comment of a pull request: the
+// comment's id on GitHub and the digest of what it holds.
+func (s *store) prComment(pr int) (commentID int64, digest string, err error) {
+	err = s.db.QueryRow(`SELECT comment_id, digest FROM pr_comments WHERE pr = ?`, pr).Scan(&commentID, &digest)
+	if err == sql.ErrNoRows {
+		return 0, "", nil
+	}
+	return commentID, digest, err
+}
+
+func (s *store) setPRComment(pr int, commentID int64, digest string, jobID int64) error {
+	_, err := s.db.Exec(`INSERT INTO pr_comments(pr, comment_id, digest, job_id) VALUES(?, ?, ?, ?)
+		ON CONFLICT(pr) DO UPDATE SET comment_id = excluded.comment_id, digest = excluded.digest, job_id = excluded.job_id`, pr, commentID, digest, jobID)
 	return err
 }
 

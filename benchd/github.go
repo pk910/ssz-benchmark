@@ -258,6 +258,87 @@ func (c *checkReporter) sync(ctx context.Context, j *job) {
 	if err := c.db.setJobCheck(j.ID, checkID, newDigest, done); err != nil {
 		log.Printf("check for job %d: %v", j.ID, err)
 	}
+	if done && j.State == stateDone && j.PR != 0 {
+		c.syncComment(ctx, j)
+	}
+}
+
+// commentMarker opens the sticky comment, so that it can be found again
+// on a pull request the database does not remember it for.
+const commentMarker = "<!-- sszbench: the benchmark comment, updated with every measured commit -->"
+
+// renderComment is the pull request's sticky comment: the check's title as
+// a heading, the latest measured job named and linked, then the check's
+// summary (the engine table, the per-object breakdown, the links to the
+// job and to the pull request's page).
+func renderPRComment(j *job, results []result, nf noiseFloor, publicURL string) string {
+	link := ""
+	if publicURL != "" {
+		link = fmt.Sprintf("%s/#/job/%d", strings.TrimRight(publicURL, "/"), j.ID)
+	}
+	title, summary := renderCheck(j, results, nf, link, fmt.Sprintf("%d passes", j.Passes))
+	var sb strings.Builder
+	sb.WriteString(commentMarker + "\n")
+	fmt.Fprintf(&sb, "### Benchmark: %s\n\n", title)
+	if link != "" {
+		fmt.Fprintf(&sb, "Latest measured commit `%s`, [job #%d](%s). This comment is updated with every measured commit of the pull request.\n\n", shortSHA(j.HeadSHA), j.ID, link)
+	}
+	sb.WriteString(summary)
+	return truncate(sb.String(), 65000)
+}
+
+// syncComment creates or updates the pull request's sticky comment for a
+// measured job. The comment's id is kept; a pull request the database does
+// not remember is searched for the marker first, so that one comment stands
+// for the pull request however often the service restarts.
+func (c *checkReporter) syncComment(ctx context.Context, j *job) {
+	results, err := c.db.resultsFor(j.ID)
+	if err != nil {
+		log.Printf("comment for pull request #%d: %v", j.PR, err)
+		return
+	}
+	body := renderPRComment(j, results, c.db.noiseFloor(c.local), c.publicURL)
+	sum := sha256.Sum256([]byte(body))
+	digest := hex.EncodeToString(sum[:8])
+	commentID, stored, err := c.db.prComment(j.PR)
+	if err != nil {
+		log.Printf("comment for pull request #%d: %v", j.PR, err)
+		return
+	}
+	if commentID != 0 && stored == digest {
+		return
+	}
+	if commentID == 0 {
+		var existing []struct {
+			ID   int64  `json:"id"`
+			Body string `json:"body"`
+		}
+		if err := c.app.call(ctx, "GET", fmt.Sprintf("/repos/%s/issues/%d/comments?per_page=100", c.repo, j.PR), nil, &existing); err == nil {
+			for _, e := range existing {
+				if strings.HasPrefix(e.Body, commentMarker) {
+					commentID = e.ID
+					break
+				}
+			}
+		}
+	}
+	in := map[string]string{"body": body}
+	var out struct {
+		ID int64 `json:"id"`
+	}
+	if commentID == 0 {
+		if err := c.app.call(ctx, "POST", fmt.Sprintf("/repos/%s/issues/%d/comments", c.repo, j.PR), in, &out); err != nil {
+			log.Printf("comment for pull request #%d: %v", j.PR, err)
+			return
+		}
+		commentID = out.ID
+	} else if err := c.app.call(ctx, "PATCH", fmt.Sprintf("/repos/%s/issues/comments/%d", c.repo, commentID), in, nil); err != nil {
+		log.Printf("comment for pull request #%d: %v", j.PR, err)
+		return
+	}
+	if err := c.db.setPRComment(j.PR, commentID, digest, j.ID); err != nil {
+		log.Printf("comment for pull request #%d: %v", j.PR, err)
+	}
 }
 
 // removeLabel takes a label off a pull request; failing to is harmless.
@@ -324,7 +405,9 @@ func (c *checkReporter) payload(j *job) (checkPayload, bool) {
 		p.Output = &checkOutput{Title: title, Summary: summary}
 		return p, false
 	case stateDone:
-		p.Status, p.Conclusion = "completed", "neutral"
+		// A measured pull request passes its check: the numbers are the
+		// verdict, in the summary and in the pull request's comment.
+		p.Status, p.Conclusion = "completed", "success"
 		results, _ := c.db.resultsFor(j.ID)
 		title, summary := renderCheck(j, results, c.db.noiseFloor(c.local), c.jobURL(j), fmt.Sprintf("%d passes", j.Passes))
 		p.Output = &checkOutput{Title: title, Summary: summary}

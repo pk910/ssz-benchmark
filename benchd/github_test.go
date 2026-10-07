@@ -29,6 +29,9 @@ type fakeGitHub struct {
 	nextID int64
 	checks map[int64]checkPayload
 	calls  []string
+	// The sticky comments by id, with the pull request they are on.
+	comments  map[int64]string
+	commentPR map[int64]int
 }
 
 func (f *fakeGitHub) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
@@ -56,6 +59,34 @@ func (f *fakeGitHub) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		_ = json.NewEncoder(rw).Encode(map[string]any{"token": "inst-token", "expires_at": time.Now().Add(time.Hour)})
 	case auth != "inst-token":
 		http.Error(rw, "bad token", http.StatusUnauthorized)
+	case req.Method == "GET" && strings.HasPrefix(req.URL.Path, "/repos/o/r/issues/") && strings.HasSuffix(req.URL.Path, "/comments"):
+		var out []map[string]any
+		for id, body := range f.comments {
+			if strings.HasSuffix(strings.TrimSuffix(req.URL.Path, "/comments"), "/"+itoa(int64(f.commentPR[id]))) {
+				out = append(out, map[string]any{"id": id, "body": body})
+			}
+		}
+		_ = json.NewEncoder(rw).Encode(out)
+	case req.Method == "POST" && strings.HasPrefix(req.URL.Path, "/repos/o/r/issues/") && strings.HasSuffix(req.URL.Path, "/comments"):
+		var in struct{ Body string }
+		_ = json.Unmarshal(body, &in)
+		if f.comments == nil {
+			f.comments, f.commentPR = map[int64]string{}, map[int64]int{}
+		}
+		id := int64(1000 + len(f.comments))
+		f.comments[id] = in.Body
+		f.commentPR[id] = 77
+		rw.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(rw).Encode(map[string]any{"id": id})
+	case req.Method == "PATCH" && strings.HasPrefix(req.URL.Path, "/repos/o/r/issues/comments/"):
+		var in struct{ Body string }
+		_ = json.Unmarshal(body, &in)
+		for id := range f.comments {
+			if strings.HasSuffix(req.URL.Path, "/"+itoa(id)) {
+				f.comments[id] = in.Body
+			}
+		}
+		_ = json.NewEncoder(rw).Encode(map[string]any{})
 	case req.Method == "POST" && req.URL.Path == "/repos/o/r/check-runs":
 		var p checkPayload
 		_ = json.Unmarshal(body, &p)
@@ -184,13 +215,53 @@ func TestCheckReporter(t *testing.T) {
 	}
 	second, _ = db.getJob(second.ID)
 	c.sync(ctx, second)
-	if p := fake.checks[2]; p.Status != "completed" || p.Conclusion != "neutral" || !strings.Contains(p.Output.Title, "(4 passes)") {
+	if p := fake.checks[2]; p.Status != "completed" || p.Conclusion != "success" || !strings.Contains(p.Output.Title, "(4 passes)") {
 		t.Fatalf("final check %+v %s", p, p.Output.Title)
+	}
+	// The measured pull request got its sticky comment: the marker, the
+	// latest job, the engines, the links.
+	if len(fake.comments) != 1 {
+		t.Fatalf("comments: %v", fake.comments)
+	}
+	for _, body := range fake.comments {
+		for _, want := range []string{commentMarker, "job #" + itoa(second.ID), "Codegen", "#/pr/77", "#/job/" + itoa(second.ID)} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("comment lacks %q:\n%s", want, body)
+			}
+		}
 	}
 	calls = len(fake.calls)
 	c.syncOpen(ctx)
 	if len(fake.calls) != calls {
 		t.Fatalf("a final check was touched again: %v", fake.calls[calls:])
+	}
+	// Another measured job of the pull request updates the same comment.
+	again := &job{Kind: kindCommit, Branch: "feature", HeadSHA: strings.Repeat("4", 40), BaseSHA: strings.Repeat("b", 40), BaseRef: "master", PR: 77}
+	if err := db.insertJob(again); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.startJob(again.ID, "go1.27", "deadbeef", ""); err != nil {
+		t.Fatal(err)
+	}
+	againSamples := syntheticSamples(again.ID)
+	if err := db.insertSamples(againSamples); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.replaceResults(again.ID, summarize(againSamples)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.finishJob(again.ID, stateDone, 4, "", 600); err != nil {
+		t.Fatal(err)
+	}
+	again, _ = db.getJob(again.ID)
+	c.sync(ctx, again)
+	if len(fake.comments) != 1 {
+		t.Fatalf("a second comment: %v", fake.comments)
+	}
+	for _, body := range fake.comments {
+		if !strings.Contains(body, "job #"+itoa(again.ID)) {
+			t.Fatalf("comment not updated:\n%s", body)
+		}
 	}
 
 	// A failed job reports why, without failing the commit.
@@ -202,7 +273,7 @@ func TestCheckReporter(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.syncOpen(ctx)
-	if p := fake.checks[3]; p.Conclusion != "neutral" || !strings.Contains(p.Output.Summary, "does not compile") {
+	if p := fake.checks[4]; p.Conclusion != "neutral" || !strings.Contains(p.Output.Summary, "does not compile") {
 		t.Fatalf("failed check %+v", p)
 	}
 }
