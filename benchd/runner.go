@@ -369,6 +369,16 @@ func (r *runner) runJob(ctx context.Context, j *job) bool {
 			}
 			s.hdir = filepath.Join(r.cfg.dataDir, "hb", hash+"-"+lib.Name+"-"+short)
 			if err := r.buildAdapter(ctx, s, lib, logw); err != nil {
+				if ctx.Err() == nil {
+					// A version of another library the adapter cannot build
+					// (a commit before the types it generates existed) is
+					// not measured, and that is not a failure of the
+					// service: the job is skipped, the note says why.
+					logw("skipped: the adapter cannot build this version: %v", err)
+					_ = r.store.skip(j.ID, "the adapter cannot build this version of the library: "+firstErrorLine(err), err.Error(), time.Since(start).Seconds())
+					r.setPhase(nil, "")
+					return false
+				}
 				return fail(fmt.Errorf("build %s: %w", s.name, err))
 			}
 		}
@@ -878,6 +888,18 @@ func (r *runner) discover(ctx context.Context, s *side, seed, jobDir string, onl
 	}
 	logw("discovered %d leaves", len(leaves))
 	return leaves, counts, nil
+}
+
+// firstErrorLine is the first line of a build's output that names an
+// error, or its last line, for a note.
+func firstErrorLine(err error) string {
+	lines := strings.Split(err.Error(), "\n")
+	for _, l := range lines {
+		if strings.Contains(l, "error") {
+			return strings.TrimSpace(l)
+		}
+	}
+	return strings.TrimSpace(lines[len(lines)-1])
 }
 
 // jobSeeds are the layout seeds a job measures under: the runner's, or

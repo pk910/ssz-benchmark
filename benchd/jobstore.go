@@ -30,6 +30,9 @@ type jobStore interface {
 	// stand in for measuring it, keyed "engine/object/op|seed".
 	baseRuns(j *job, seeds []string) (map[string]sample, error)
 	finish(id int64, passes int, errText string, seconds float64) error
+	// skip ends a job without a measurement and without blame: a version
+	// of a library the adapter cannot build; the note says why.
+	skip(id int64, note, errText string, seconds float64) error
 	interrupted(id int64) error
 	// waiting returns a queued job that is no refinement and that the
 	// runner could take (0: none); giveWay puts a refinement run that
@@ -217,6 +220,14 @@ func (s *localStore) giveWay(id, _ int64, _ int) error {
 	// Back into the queue, behind every job that is no refinement.
 	_, err := s.db.db.Exec(`UPDATE jobs SET state = ?, started = NULL, priority = -1 WHERE id = ? AND state = ?`, stateQueued, id, stateRunning)
 	return err
+}
+
+func (s *localStore) skip(id int64, note, errText string, seconds float64) error {
+	defer s.checks.syncJob(id)
+	if err := s.db.setJobNote(id, note); err != nil {
+		return err
+	}
+	return s.db.finishJob(id, stateSkipped, 0, errText, seconds)
 }
 
 func (s *localStore) interrupted(id int64) error {

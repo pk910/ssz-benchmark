@@ -26,6 +26,7 @@ import (
 //	POST /runner/job/<id>/reset
 //	POST /runner/job/<id>/samples []sample
 //	POST /runner/job/<id>/finish  {Passes,Error,Seconds}
+//	POST /runner/job/<id>/skip  {Note,Error,Seconds}
 //	POST /runner/job/<id>/interrupted
 
 // remoteStore is the jobStore of a worker: HTTP calls to the controller.
@@ -155,6 +156,10 @@ func (s *remoteStore) finish(id int64, passes int, errText string, seconds float
 // A worker does not stop a refinement run for a waiting job.
 func (s *remoteStore) waiting(string) (int64, error)   { return 0, nil }
 func (s *remoteStore) giveWay(int64, int64, int) error { return nil }
+
+func (s *remoteStore) skip(id int64, note, errText string, seconds float64) error {
+	return s.call("POST", fmt.Sprintf("/runner/job/%d/skip", id), map[string]any{"Note": note, "Error": errText, "Seconds": seconds}, nil)
+}
 
 func (s *remoteStore) interrupted(id int64) error {
 	return s.call("POST", fmt.Sprintf("/runner/job/%d/interrupted", id), nil, nil)
@@ -316,6 +321,16 @@ func (a *runnerAPI) handle(rw http.ResponseWriter, req *http.Request) {
 				return
 			}
 			err = a.store.finish(id, in.Passes, in.Error, in.Seconds)
+		case "skip":
+			var in struct {
+				Note    string
+				Error   string
+				Seconds float64
+			}
+			if !decode(&in) {
+				return
+			}
+			err = a.store.skip(id, in.Note, in.Error, in.Seconds)
 		case "interrupted":
 			err = a.store.interrupted(id)
 		default:
