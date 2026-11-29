@@ -309,7 +309,7 @@ func renderPRComment(j *job, results []result, nf noiseFloor, publicURL string) 
 		e := engines[name]
 		fmt.Fprintf(&sb, "| %s | %s | %d | %d | %d |\n", name, pct(e.geomean()), e.slower, e.faster, e.n)
 	}
-	sb.WriteString("\nΔ is head against base in cycles of the measured thread (wall time for HashTreeRoot (async), the hash tree root with background workers): the median over the passes, each of which links both sides with another function layout. \"slower\" and \"faster\" count the operations whose median lies beyond the noise floor and beyond what the layouts alone did to this pair, with at least three quarters of the passes agreeing.\n")
+	sb.WriteString("\nΔ is head against base in cycles of the measured thread (wall time for HashTreeRoot (async), the hash tree root with background workers): the median over the layout seeds of every run of the pair, each seed linking both sides with another function layout. \"slower\" and \"faster\" count the operations whose median lies beyond the noise floor and beyond what the layouts alone did to this pair, with at least three quarters of the seeds agreeing.\n")
 
 	// Per operation across the objects, one column group per engine.
 	byOp := aggregate(own, nf, func(r result) string { return baseEngine(r.Engine) + "|" + opLabel(r.Engine, r.Op) })
@@ -366,7 +366,7 @@ func (a *aggregation) geomean() float64 { return (math.Exp(mean(a.logs)) - 1) * 
 // aggregate groups the results by key and folds each group as renderCheck
 // folds an engine.
 func aggregate(own []result, nf noiseFloor, key func(result) string) map[string]*aggregation {
-	floor := func(r result) float64 { return max(0.5, nf.PerLeaf[joinKey(r.Engine, r.Object, r.Op)]) }
+	floor := nf.floor
 	out := map[string]*aggregation{}
 	for _, r := range own {
 		m, _, _ := checkMetric(r)
@@ -508,7 +508,7 @@ func (c *checkReporter) payload(j *job) (checkPayload, bool) {
 			p.Output = &checkOutput{Title: "Building and measuring", Summary: c.pairLine(j) + "\n\nThe first numbers appear after the first pass."}
 			return p, false
 		}
-		results := summarize(samples)
+		results := summarizeRuns(samples)
 		title, summary := renderCheck(j, results, c.db.noiseFloor(c.local), c.jobURL(j), fmt.Sprintf("provisional, %d pass(es) so far", passes))
 		p.Output = &checkOutput{Title: title, Summary: summary}
 		return p, false
@@ -523,6 +523,10 @@ func (c *checkReporter) payload(j *job) (checkPayload, bool) {
 	case stateSkipped:
 		p.Status, p.Conclusion = "completed", "skipped"
 		p.Output = &checkOutput{Title: "Superseded by a newer commit", Summary: c.pairLine(j) + "\n\n" + j.Note}
+		if strings.HasPrefix(j.Note, unmeasuredNote) {
+			p.Conclusion = "neutral"
+			p.Output.Title = "Nothing to measure"
+		}
 		return p, true
 	default: // failed
 		p.Status, p.Conclusion = "completed", "neutral"
@@ -585,7 +589,7 @@ func renderCheck(j *job, results []result, nf noiseFloor, link, state string) (s
 	sort.SliceStable(own, func(a, b int) bool {
 		return leafLess(own[a].Object, own[a].Op, own[a].Engine, own[b].Object, own[b].Op, own[b].Engine)
 	})
-	floor := func(r result) float64 { return max(0.5, nf.PerLeaf[joinKey(r.Engine, r.Object, r.Op)]) }
+	floor := nf.floor
 	beyond := func(r result) bool {
 		m, _, _ := checkMetric(r)
 		return m.changed(floor(r))
@@ -638,7 +642,7 @@ func renderCheck(j *job, results []result, nf noiseFloor, link, state string) (s
 		titleParts = append(titleParts, name+" "+pct(gm))
 	}
 	sb.WriteString("\nΔ is head against base in cycles of the measured thread (wall time for HashTreeRoot (async), the hash tree root with background workers): the median over the passes, each of which links both sides with another function layout. ")
-	sb.WriteString("**Bold** marks a change: the median lies beyond the operation's noise floor and beyond what the layouts alone did to this pair, and at least three quarters of the passes agree. \"slower\" and \"faster\" count those.\n")
+	sb.WriteString("**Bold** marks a change: the median lies beyond the operation's noise floor and beyond what the layouts alone did to this pair, and at least three quarters of the seeds agree. \"slower\" and \"faster\" count those.\n")
 
 	// Per object: one row per operation, one column pair per engine.
 	kinds := false
@@ -689,7 +693,7 @@ func renderCheck(j *job, results []result, nf noiseFloor, link, state string) (s
 				delta := pct(m.PMed)
 				if beyond(r) {
 					delta = "**" + delta + "**"
-					if work, ok := r.workChanged(); ok && !isAsync(r.Engine) {
+					if work, ok := r.workChanged(nf.instrBand(r)); ok && !isAsync(r.Engine) {
 						if work {
 							delta += " ¹"
 						} else {

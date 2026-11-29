@@ -59,45 +59,49 @@ func (s *store) harnessOf(subject, sha string) string {
 // bySeed reduces the runs of a commit to one per operation and layout
 // seed: the median of every figure over the runs of that seed.
 func bySeed(runs []sample, side string) map[string]sample {
-	groups := map[string][]sample{}
+	groups := make(map[string][]sample, len(runs)/4+1)
 	for _, sm := range runs {
 		k := sm.Engine + "/" + sm.Object + "/" + sm.Op + "|" + sm.Seed
 		groups[k] = append(groups[k], sm)
 	}
-	out := map[string]sample{}
+	out := make(map[string]sample, len(groups))
 	for k, g := range groups {
-		m := g[0]
-		m.Side, m.JobID = side, 0
-		pick := func(f func(sample) float64) float64 {
-			vals := make([]float64, len(g))
-			for i, sm := range g {
-				vals[i] = f(sm)
-			}
-			return median(vals)
-		}
-		m.Ns = pick(func(sm sample) float64 { return sm.Ns })
-		m.Bytes = pick(func(sm sample) float64 { return sm.Bytes })
-		m.Allocs = pick(func(sm sample) float64 { return sm.Allocs })
-		m.Cycles = pick(func(sm sample) float64 { return sm.Cycles })
-		m.Instrs = pick(func(sm sample) float64 { return sm.Instrs })
-		m.Steal = 0
-		extra := map[string][]float64{}
-		for _, sm := range g {
-			m.Steal += sm.Steal
-			for key, v := range sm.Extra {
-				extra[key] = append(extra[key], v)
-			}
-		}
-		m.Extra = nil
-		for key, vals := range extra {
-			if m.Extra == nil {
-				m.Extra = map[string]float64{}
-			}
-			m.Extra[key] = median(vals)
-		}
-		out[k] = m
+		out[k] = medianSample(g, side, 0)
 	}
 	return out
+}
+
+// sameBoot keeps the runs of the newest boot both commits were measured
+// in: the absolute values of two boots may lie apart (memory backing,
+// kernel), which a comparison across jobs would take for a change. When
+// the two share no boot, all runs stay and mixed is true.
+func sameBoot(head, base []sample, boots map[int64]string) (h, b []sample, boot string, mixed bool) {
+	if len(base) == 0 {
+		return head, base, "", false
+	}
+	inBase := make(map[string]bool, 4)
+	for _, sm := range base {
+		inBase[boots[sm.JobID]] = true
+	}
+	var newest int64 = -1
+	for _, sm := range head {
+		if bt := boots[sm.JobID]; inBase[bt] && sm.JobID > newest {
+			newest, boot = sm.JobID, bt
+		}
+	}
+	if newest < 0 {
+		return head, base, "", true
+	}
+	keep := func(runs []sample) []sample {
+		out := make([]sample, 0, len(runs))
+		for _, sm := range runs {
+			if boots[sm.JobID] == boot {
+				out = append(out, sm)
+			}
+		}
+		return out
+	}
+	return keep(head), keep(base), boot, false
 }
 
 // compareCommits compares the runs of a head commit with those of a base
@@ -187,6 +191,9 @@ type commitPage struct {
 	BaseJobs []*job
 	Results  []result
 	Noise    noiseFloor
+	// MixedBoots: head and base share no boot of the machine, so the
+	// comparison spans boots and may carry a level shift between them.
+	MixedBoots bool
 }
 
 func (w *webServer) apiCommit(rw http.ResponseWriter, req *http.Request) {
@@ -282,8 +289,18 @@ func (w *webServer) commitView(sub *subject, sha, baseSHA string) (*commitPage, 
 	}
 	var base []sample
 	var baseJobs []*job
+	mixed := false
 	if baseSHA != "" {
 		base, baseJobs, _ = w.db.commitRuns(sub.Name, baseSHA, harness)
+		ids := make([]int64, 0, len(jobs)+len(baseJobs))
+		for _, j := range append(append([]*job{}, jobs...), baseJobs...) {
+			ids = append(ids, j.ID)
+		}
+		boots, err := w.db.jobBoots(ids)
+		if err != nil {
+			return nil, err
+		}
+		head, base, _, mixed = sameBoot(head, base, boots)
 	}
 	results := compareCommits(head, base)
 	if results == nil {
@@ -307,5 +324,5 @@ func (w *webServer) commitView(sub *subject, sha, baseSHA string) (*commitPage, 
 	if baseJobs == nil {
 		baseJobs = []*job{}
 	}
-	return &commitPage{sub.Name, sha, desc, harness, repoURL(sub.Name), baseSHA, len(baseJobs), baseSHA != "" && len(base) == 0, bases, jobs, baseJobs, results, w.noiseFloor()}, nil
+	return &commitPage{sub.Name, sha, desc, harness, repoURL(sub.Name), baseSHA, len(baseJobs), baseSHA != "" && len(base) == 0, bases, jobs, baseJobs, results, w.noiseFloor(), mixed}, nil
 }

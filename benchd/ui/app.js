@@ -170,7 +170,7 @@
   // A change counts when it exceeds the machine's noise for that operation
   // (p95 |Δ| over the self-comparisons, at least 0.5%) and the median
   // delta agrees in sign with the mean.
-  let leafNoise = {};
+  let leafNoise = {}, instrNoise = {};
   const floorOf = key => Math.max(0.5, (key && leafNoise[key]) || 0);
   // delta is the result's headline: the median of the per-pass deltas
   // (each pass links both sides with another function layout), so one
@@ -204,14 +204,22 @@
   // kindOf tells what a change of an operation is made of: 'code' when its
   // instructions per op moved (it does different work), 'same' when they
   // did not (the same work executes differently), null without counters.
+  // The instructions follow the layout a little (executed alignment
+  // padding), so the test is that of the cycles: the band of the per-seed
+  // deltas and their agreement, with twice the operation's instruction
+  // noise (at least 0.5%) as the floor. The same rule as workChanged.
   const INSTR_MOVED = 0.5;
+  const instrBand = r => Math.max(INSTR_MOVED, 2 * (instrNoise[`${r.Engine}/${r.Object}/${r.Op}`] || 0));
   function kindOf(r) {
     if (!r || !r.Instrs || !(r.Instrs.Base > 0) || !(r.Instrs.Head > 0) || r.Engine.endsWith('Async')) return null;
-    return Math.abs(delta(r.Instrs)) >= INSTR_MOVED ? 'code' : 'same';
+    const m = r.Instrs, floor = instrBand(r);
+    if (!(m.PN > 0)) return Math.abs(m.Delta) >= floor ? 'code' : 'same';
+    const band = Math.max(floor, m.PN > 1 ? 2 * m.PSpread / Math.sqrt(m.PN) : 0);
+    return Math.abs(m.PMed) > band && m.PAgree >= Math.ceil(0.75 * m.PN) ? 'code' : 'same';
   }
   const kindText = r => kindOf(r) === 'code'
     ? `instructions per op ${pct(delta(r.Instrs))}: the code does different work`
-    : `instructions per op unchanged (${pct(delta(r.Instrs))}): the same work executes differently (code layout, cache or branch behaviour)`;
+    : `instructions per op within their band (${pct(delta(r.Instrs))}): the same work executes differently (code layout, cache or branch behaviour)`;
   const kindChip = r => kindOf(r) ? `<span class="kind ${kindOf(r)}" title="${kindText(r)}">${kindOf(r) === 'code' ? 'code' : 'same work'}</span>` : '';
   // cpi is cycles per instruction of one side of a result.
   const cpi = (r, side) => r.Instrs && r.Instrs[side] > 0 && r.Cycles[side] > 0 ? r.Cycles[side] / r.Instrs[side] : 0;
@@ -502,7 +510,7 @@
   const repoCommits = (v, commits) => !commits.length ? `<p class="muted">${v.Branch ? 'no commit of the main branch known yet' : 'a fixed version: no branch is followed'}</p>`
     : `<table class="commits"><thead><tr><th>Commit</th><th>Date</th><th>Description</th><th>Change against the measured commit before <span class="muted" style="text-transform:none">(per engine)</span></th><th class="num">Runs</th><th>Measured</th></tr></thead><tbody>${commits.map(c =>
       `<tr class="${c.State ? '' : 'unmeasured'}"><td class="nowrap">${commitLink(c.SHA, v.Name)}${tagBadges(c)}</td><td class="muted nowrap">${commitAge(c.Committed)}</td><td>${commitDesc(v, c)}</td><td>${stepChips(c, v)}</td><td class="num">${c.Runs || ''}</td><td class="muted">${c.Jobs ? `${c.Measured ? when(c.Measured * 1000) : esc(c.State)} · <a href="#/jobs?repo=${encodeURIComponent(v.Name)}&sha=${c.SHA}">${c.Jobs} job${c.Jobs === 1 ? '' : 's'}</a>` : ''}</td></tr>`).join('')}</tbody></table>`;
-  const repoTargets = v => (v.Targets || []).map(t => `<span class="chip">${esc(t.Name)} <b>${esc(t.Label)}</b></span> ${commitLink(t.SHA, v.Name)}`).join(' &nbsp; ');
+  const repoTargets = v => (v.Targets || []).map(t => `<span class="chip">${esc(t.Name)} <b>${esc(t.Label)}</b></span> ${commitLink(t.SHA, v.Name)}${t.Broken ? ` <span class="badge worse" title="${esc(t.Broken)}">not measured</span>` : ''}`).join(' &nbsp; ');
   const repoTitle = v => `${langMark(SUBJECT_LANG[v.Name])}${esc(v.Name)} <span class="muted small">${repoLink(v.Name)}</span>`;
   // repoFacts: what the page knows of the library in one line.
   const repoFacts = v => [v.Branch ? `${v.Total} commit${v.Total === 1 ? '' : 's'} of ${esc(v.Branch)}, ${v.Measured} measured` : '', v.PullRequests && v.PullRequests.length ? `<a href="#/repo/${encodeURIComponent(v.Name)}">${v.PullRequests.length} open pull request${v.PullRequests.length === 1 ? '' : 's'}</a>` : ''].filter(Boolean).join(' · ');
@@ -1074,6 +1082,7 @@
     const d = await get('/api/job/' + id);
     repo = d.Repo;
     leafNoise = (d.Noise && d.Noise.PerLeaf) || {};
+    instrNoise = (d.Noise && d.Noise.InstrPerLeaf) || {};
     const j = d.Job, m = curMetric(true);
     d.Results.forEach(withExtras);
     const mxs = buildMatrices(d.Results);
@@ -1113,6 +1122,7 @@
     const baseSel = params.get('base');
     const d = await get(`/api/commit/${subject}/${sha}` + (baseSel !== null ? '?base=' + encodeURIComponent(baseSel) : ''));
     leafNoise = (d.Noise && d.Noise.PerLeaf) || {};
+    instrNoise = (d.Noise && d.Noise.InstrPerLeaf) || {};
     const m = curMetric(true);
     d.Results.forEach(withExtras);
     const mxs = buildMatrices(d.Results);
@@ -1126,7 +1136,7 @@
       <div class="cards">
         <div class="card"><h3>Commit</h3><div class="mono">${esc((d.Desc || '').replace(/^[0-9a-f]{7,12} /, ''))}</div><div class="sub">everything measured of this commit: ${d.Jobs.length} job${d.Jobs.length === 1 ? '' : 's'}, harness ${esc(d.Harness)}</div></div>
         <div class="card"><h3>Compared against</h3><select id="commitBase">${options.join('')}</select>
-          <div class="sub">${d.Base ? (d.NoBase ? '<span class="worse">this base has no runs with this harness version: the values stand alone</span>' : `${commitLink(d.Base, d.Subject)} · ${d.BaseRuns} job${d.BaseRuns === 1 ? '' : 's'} measured it. Runs of both commits are paired by layout seed; a seed only one of them was run under does not count.`) : 'no base chosen'}</div></div>
+          <div class="sub">${d.Base ? (d.NoBase ? '<span class="worse">this base has no runs with this harness version: the values stand alone</span>' : `${commitLink(d.Base, d.Subject)} · ${d.BaseRuns} job${d.BaseRuns === 1 ? '' : 's'} measured it. Runs of both commits are paired by layout seed; a seed only one of them was run under does not count, and only runs of the newest boot both were measured in count.${d.MixedBoots ? ' <span class="worse">The two share no boot of the machine: the comparison spans a reboot and may show its shift as a change.</span>' : ''}`) : 'no base chosen'}</div></div>
       </div>
       <div class="toolbar">${metricTabs(true)}<div class="tabs" id="modeTabs"${oneSided ? ' style="display:none"' : ''}><button data-mode="rel" class="${chartMode === 'rel' ? 'active' : ''}">change in %</button><button data-mode="abs" class="${chartMode === 'abs' ? 'active' : ''}">measured values</button></div>${mode === 'abs' ? `<label class="check"><input type="checkbox" id="chartLibs" ${chartLibs ? 'checked' : ''}> with the other libraries</label>` : ''}</div>
       ${measured.length ? sectionsHTML(mxs, m, mode, null, d.Subject) : '<p class="muted">Nothing is measured of this commit yet: no job of it has finished.</p>'}

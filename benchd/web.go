@@ -430,13 +430,13 @@ func (w *webServer) apiJob(rw http.ResponseWriter, req *http.Request) {
 		var results []result
 		if j.State == stateRunning {
 			samples, _ := w.db.samplesFor(j.ID)
-			results = summarize(samples)
+			results = summarizeRuns(samples)
 		} else {
 			// A job's page shows what the job measured; the runs of all
 			// jobs of a commit are on the commit's page.
 			samples, _ := w.db.samplesFor(j.ID)
 			if len(samples) > 0 {
-				results = summarize(samples)
+				results = summarizeRuns(samples)
 			} else {
 				results, _ = w.db.resultsFor(j.ID)
 			}
@@ -501,7 +501,7 @@ func (w *webServer) apiJob(rw http.ResponseWriter, req *http.Request) {
 			}
 		}
 		var res *result
-		if rs := summarize(samples); len(rs) > 0 {
+		if rs := summarizeRuns(samples); len(rs) > 0 {
 			res = &rs[0]
 		}
 		w.writeJSON(rw, struct {
@@ -936,10 +936,15 @@ type noiseFloor struct {
 	MedianAbs float64 // median |delta| of ns/op over every leaf and noise job
 	P95Abs    float64
 	PerLeaf   map[string]float64 // engine/object/op -> p95 |delta| of ns/op, controller machine
-	Rows      []noiseRow
-	Steal     int
-	JobIDs    []int64
-	PerRunner map[string]noiseStat // runner -> overall |delta time| statistics
+	// InstrPerLeaf: engine/object/op -> p95 |delta| of the instructions per
+	// op between runs of the same binary, controller machine. Small
+	// operations repeat their instruction count less exactly (the runtime
+	// work around them varies), so a "code" change must move it further.
+	InstrPerLeaf map[string]float64
+	Rows         []noiseRow
+	Steal        int
+	JobIDs       []int64
+	PerRunner    map[string]noiseStat // runner -> overall |delta time| statistics
 }
 
 type noiseRow struct {
@@ -956,10 +961,23 @@ type noiseStat struct {
 
 func (w *webServer) noiseFloor() noiseFloor { return w.db.noiseFloor(w.cfg.name) }
 
+// floor is the band below which a result's cycles or time do not count
+// as changed: the operation's noise floor, at least 0.5%.
+func (nf noiseFloor) floor(r result) float64 {
+	return max(0.5, nf.PerLeaf[joinKey(r.Engine, r.Object, r.Op)])
+}
+
+// instrBand is how far the instructions per op of a result must move to
+// count as different work: twice what the same binary varies by, at
+// least instrMoved.
+func (nf noiseFloor) instrBand(r result) float64 {
+	return max(instrMoved, 2*nf.InstrPerLeaf[joinKey(r.Engine, r.Object, r.Op)])
+}
+
 // noiseFloorOf computes the noise floor from the finished noise jobs;
 // local names the controller machine, whose jobs feed the overall figures.
 func noiseFloorOf(db *store, local string) noiseFloor {
-	nf := noiseFloor{PerLeaf: map[string]float64{}, Rows: []noiseRow{}, JobIDs: []int64{}, PerRunner: map[string]noiseStat{}}
+	nf := noiseFloor{PerLeaf: map[string]float64{}, InstrPerLeaf: map[string]float64{}, Rows: []noiseRow{}, JobIDs: []int64{}, PerRunner: map[string]noiseStat{}}
 	sets, err := noiseSets(db)
 	if err != nil {
 		return nf
@@ -1015,6 +1033,7 @@ func noiseFloorOf(db *store, local string) noiseFloor {
 		_, leafKey, _ := strings.Cut(k, "|")
 		if g.runner == local {
 			nf.PerLeaf[leafKey] = percentile(g.ns, 0.95)
+			nf.InstrPerLeaf[leafKey] = percentile(g.i, 0.95)
 		}
 		parts := strings.SplitN(leafKey, "/", 3)
 		nf.Rows = append(nf.Rows, noiseRow{Runner: g.runner, Engine: parts[0], Object: parts[1], Op: parts[2], N: len(g.ns),

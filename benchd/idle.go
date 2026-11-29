@@ -27,6 +27,10 @@ const (
 	// time, a commit measured for weeks would never get a turn again next
 	// to a new one.
 	refineWindow = 48 * time.Hour
+
+	// saturatedEvery: one planned run in this many goes to a comparison
+	// that has seen every seed set (see idlePlan).
+	saturatedEvery = 4
 )
 
 // candidate is a commit that idle time may run again.
@@ -36,13 +40,18 @@ type candidate struct {
 	job    *job // the job to queue for it
 }
 
-// openPRs lists the open pull requests of the mirrored library.
+// openPRs lists the open pull requests of the mirrored library, those
+// from forks included (their heads are measured once a maintainer approved
+// them, and every build runs in the sandbox).
 func (c *prCache) openPRs() []pullRequest {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out := make([]pullRequest, 0, len(c.byHead))
+	out := make([]pullRequest, 0, len(c.byHead)+len(c.forks))
 	for _, pr := range c.byHead {
 		out = append(out, pr)
+	}
+	for _, f := range c.forks {
+		out = append(out, pullRequest{Number: f.Number, HeadRef: f.Label, HeadSHA: f.HeadSHA, BaseRef: f.BaseRef, Title: f.Title, Fork: true})
 	}
 	sort.Slice(out, func(a, b int) bool { return out[a].Number < out[b].Number })
 	return out
@@ -91,7 +100,9 @@ func (s *scheduler) candidates() ([]candidate, error) {
 			if weight < 1 {
 				break
 			}
-			if prev.Subject == own.Name {
+			// A head that changes nothing the harness builds compares a
+			// binary with itself: there is nothing to refine.
+			if prev.Subject == own.Name && s.measured(prev.BaseSHA, prev.HeadSHA) && s.haveCommit(pr, prev.HeadSHA) {
 				out = append(out, candidate{sub: own, weight: weight * own.weight(), job: &job{Kind: kindCommit, Subject: own.Name, Branch: prev.Branch, HeadSHA: prev.HeadSHA, HeadDesc: prev.HeadDesc,
 					BaseSHA: prev.BaseSHA, BaseRef: prev.BaseRef, BaseDesc: prev.BaseDesc, PR: prev.PR}})
 			}
@@ -155,6 +166,24 @@ func (s *scheduler) candidates() ([]candidate, error) {
 		out = append(out, *byCommit[k])
 	}
 	return out, nil
+}
+
+// haveCommit makes sure the mirror holds a pull request head before a run
+// is planned for it. A fork's head lives under refs/pr/<n>, which the
+// mirror's pruning fetch removes again; it is fetched anew when its commit
+// is gone.
+func (s *scheduler) haveCommit(pr pullRequest, sha string) bool {
+	if s.git == nil {
+		return true
+	}
+	if _, err := s.git.revParse(sha); err == nil {
+		return true
+	}
+	if !pr.Fork {
+		return false
+	}
+	got, err := s.git.fetchPR(pr.Number)
+	return err == nil && got == sha
 }
 
 func splitList(s, sep string) []string {
@@ -224,7 +253,8 @@ func (s *scheduler) idlePlan(horizon time.Duration) ([]*job, error) {
 	since := now.Add(-refineWindow)
 	type scored struct {
 		candidate
-		runs       float64
+		runs       float64   // runs in the refinement window
+		total      int       // runs with the current harness version
 		last, self time.Time // last run of the library, and of the commit
 		took       time.Duration
 	}
@@ -254,7 +284,11 @@ func (s *scheduler) idlePlan(horizon time.Duration) ([]*job, error) {
 		if took <= 0 {
 			took = 20 * time.Minute
 		}
-		pool = append(pool, &scored{candidate: c, runs: float64(recent), self: self, took: took})
+		total, err := s.db.pairRunsWith(c.sub.Name, c.job.HeadSHA, c.job.BaseSHA, hash, s.cfg.name)
+		if err != nil {
+			return nil, err
+		}
+		pool = append(pool, &scored{candidate: c, runs: float64(recent), total: total, self: self, took: took})
 	}
 	if len(pool) == 0 {
 		return nil, nil
@@ -263,7 +297,21 @@ func (s *scheduler) idlePlan(horizon time.Duration) ([]*job, error) {
 	if last, err := s.db.lastJob(); err == nil && last != nil {
 		prevSHA, prevGroup = last.HeadSHA, idleGroup(last)
 	}
+	// A comparison that has not seen every seed set yet goes first: each of
+	// its runs adds layouts, while a saturated one only repeats them. Every
+	// saturatedEvery-th run is a saturated one's all the same, since its
+	// repeated seed sets are what the noise floor is made of.
+	prefer := false
+	tier := func(c *scored) int {
+		if (c.total >= seedSets) == prefer {
+			return 0
+		}
+		return 1
+	}
 	less := func(a, b *scored) bool {
+		if ta, tb := tier(a), tier(b); ta != tb {
+			return ta < tb
+		}
 		if sa, sb := a.runs/a.weight, b.runs/b.weight; sa != sb {
 			return sa < sb
 		}
@@ -275,6 +323,7 @@ func (s *scheduler) idlePlan(horizon time.Duration) ([]*job, error) {
 	var plan []*job
 	var planned time.Duration
 	for len(plan) == 0 || (planned < horizon && len(plan) < 100) {
+		prefer = len(plan)%saturatedEvery == saturatedEvery-1
 		// The best of another pull request or library; else the best of
 		// another commit; the commit that ran last only when the machine
 		// would stand still otherwise.
@@ -303,6 +352,7 @@ func (s *scheduler) idlePlan(horizon time.Duration) ([]*job, error) {
 		planned += best.took
 		at := now.Add(planned)
 		best.runs++
+		best.total++
 		best.self, lastOf[best.sub.Name] = at, at
 		prevSHA, prevGroup = j.HeadSHA, idleGroup(&j)
 	}

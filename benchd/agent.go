@@ -88,26 +88,35 @@ More: /api/job/<id>/samples (every single run of a job), /raw/<id>/<file>
   pass measures both sides built with the same seed. Numbers per call:
   time (ns), cycles and instructions of the measured thread (hardware
   counters, user mode), allocated bytes and allocations.
-- The delta of an operation is the median over the passes of
-  (head - base) / base. Cycles are the primary metric (time for the async
-  hashing, whose work is spread over threads).
+- The delta of an operation is the median over the layout seeds of
+  (head - base) / base; the runs of one seed are folded into one value
+  first (a seed fixes the layout, so its repeats add no new layout).
+  Cycles are the primary metric (time for the async hashing, whose work
+  is spread over threads).
 
 ## Reading a result
 
 - "changed" means: the delta lies beyond the band, and at least three
-  quarters of the passes point the same way. The band is the larger of
+  quarters of the seeds point the same way. The band is the larger of
   the operation's noise floor on this machine and twice the spread of the
-  passes divided by the root of their number. Anything inside the band is
-  not a finding.
+  per-seed deltas divided by the root of their number. Anything inside
+  the band is not a finding.
 - "work" tells what kind of change it is. "code": the instructions per
-  call moved by 0.5%% or more, so the code does different work (look at the
-  diff for more or fewer instructions on that path). "same work": the
-  instructions did not move but the cycles did; that comes from how the
+  call moved beyond their own band (at least 0.5%%, more for operations
+  whose instruction count varies between runs; alignment padding makes it
+  follow the layout a little), with three quarters of the seeds agreeing,
+  so the code does different work (look at the diff for more or fewer
+  instructions on that path). "same work": the instructions did not move
+  but the cycles did; that comes from how the
   same code executes (function placement, cache, branch prediction) and is
   often a layout effect and not a regression of the change itself.
 - Allocations and bytes per call are exact; a change there is always real.
-- A single job has four passes. The commit page pools every job that
-  measured the commit and is the better source for a verdict.
+- A single job has four layout seeds; a job page shows that job alone. A
+  job's verdict in the GitHub check and comment pools every run of its
+  pair, and the commit page pools every job that measured the commit
+  (runs of one boot of the machine when both commits have one in common):
+  those are the better source for a verdict. A new pull request head gets
+  four runs (sixteen seeds) right away.
 
 ## Finding the cause of a regression
 
@@ -156,7 +165,7 @@ func mdResults(sb *strings.Builder, results []result, nf noiseFloor) {
 			plain = append(plain, r)
 		}
 	}
-	floor := func(r result) float64 { return max(0.5, nf.PerLeaf[joinKey(r.Engine, r.Object, r.Op)]) }
+	floor := nf.floor
 	row := func(r result) string {
 		m, name, fmtv := checkMetric(r)
 		verdict := "unchanged"
@@ -167,7 +176,7 @@ func mdResults(sb *strings.Builder, results []result, nf noiseFloor) {
 			}
 		}
 		work := "-"
-		if changed, ok := r.workChanged(); ok {
+		if changed, ok := r.workChanged(nf.instrBand(r)); ok {
 			work = "same work"
 			if changed {
 				work = "code"
@@ -303,7 +312,7 @@ func (w *webServer) agentJob(rw http.ResponseWriter, req *http.Request) {
 	sb.WriteString("\nHow to read the numbers: " + o + "/llms.txt. A job has few passes; the commit page of the head pools all its jobs.\n\n")
 	var results []result
 	if samples, _ := w.db.samplesFor(j.ID); len(samples) > 0 {
-		results = summarize(samples)
+		results = summarizeRuns(samples)
 	} else {
 		results, _ = w.db.resultsFor(j.ID)
 	}
@@ -359,7 +368,10 @@ func (w *webServer) agentCommit(rw http.ResponseWriter, req *http.Request) {
 			fmt.Fprintf(&sb, "  - `%s` %s, %d jobs\n", b.SHA, b.Label, b.Runs)
 		}
 	}
-	sb.WriteString("\nThe values are pooled over every job that measured the commit; head and base runs are paired by layout seed. How to read the numbers: " + o + "/llms.txt.\n\n")
+	sb.WriteString("\nThe values are pooled over every job that measured the commit; head and base runs are paired by layout seed, and only runs of the newest boot of the machine both commits were measured in count. How to read the numbers: " + o + "/llms.txt.\n\n")
+	if p.MixedBoots {
+		sb.WriteString("**The two commits share no boot of the machine:** the comparison spans a reboot, whose shift of the absolute values it takes for a change. Measure one of them again before reading it.\n\n")
+	}
 	mdResults(&sb, p.Results, p.Noise)
 	fmt.Fprintf(&sb, "\n## More data\n\n- everything as JSON: %s/api/commit/%s/%s\n- the library's commits: %s/repo/%s.md\n", o, p.Subject, p.SHA, o, p.Subject)
 	writeText(rw, sb.String())
@@ -393,6 +405,9 @@ func (w *webServer) agentRepo(rw http.ResponseWriter, req *http.Request) {
 	fmt.Fprintf(&sb, "# %s\n\n- repository: %s\n", v.Name, v.Repo)
 	for _, t := range v.Targets {
 		fmt.Fprintf(&sb, "- %s: %s at %s\n", t.Name, t.Label, mdCommit(o, v.Name, t.SHA))
+		if t.Broken != "" {
+			fmt.Fprintf(&sb, "  - **not measured:** %s\n", t.Broken)
+		}
 	}
 	fmt.Fprintf(&sb, "- %d commits on %s, %d measured; page %d of %d (?page=N)\n\n", v.Total, v.Branch, v.Measured, page, max(1, (v.Total+repoPage-1)/repoPage))
 	sb.WriteString("Newest first. The change of a measured commit is against the measured commit before it: per engine the geomean over its operations, the async hashing among them (cycles, time for the async hashing) and how many operations moved by 1% or more (faster/slower). Per-operation detail is on the commit's page.\n\n")

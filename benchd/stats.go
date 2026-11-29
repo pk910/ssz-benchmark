@@ -256,23 +256,27 @@ func (m metric) changed(floor float64) bool {
 	return m.PN == 0 || m.PAgree >= math.Ceil(0.75*m.PN)
 }
 
-// instrMoved is the change of the instructions per op from which an
-// operation counts as doing different work.
+// instrMoved is the smallest change of the instructions per op from which
+// an operation counts as doing different work.
 const instrMoved = 0.5
 
 // workChanged reports whether the instructions per op of a result moved:
-// the code does different work. When they did not, a change of its cycles
-// comes from how the same work executes (layout, cache, branches). ok is
-// false without counters.
-func (r result) workChanged() (changed, ok bool) {
+// the code does different work. The instructions follow the layout a
+// little (alignment padding inside loops is executed), so the same code
+// built as two binaries can differ by tenths of a percent under one seed
+// and the other way under the next: the test is that of the cycles, with
+// threshold (instrBand, at least instrMoved) as the floor, the band of the
+// per-seed deltas and their agreement. When they did not move, a change of
+// the cycles comes from how the same work executes (layout, cache,
+// branches). ok is false without counters.
+func (r result) workChanged(threshold float64) (changed, ok bool) {
 	if r.Instrs.Base <= 0 || r.Instrs.Head <= 0 {
 		return false, false
 	}
-	d := r.Instrs.PMed
 	if r.Instrs.PN == 0 {
-		d = r.Instrs.Delta
+		return math.Abs(r.Instrs.Delta) >= threshold, true
 	}
-	return math.Abs(d) >= instrMoved, true
+	return r.Instrs.changed(threshold), true
 }
 
 func cv(xs []float64, m float64) float64 {
@@ -281,6 +285,162 @@ func cv(xs []float64, m float64) float64 {
 	}
 	return math.Sqrt(variance(xs, m)) / m * 100
 }
+
+// seedPairs reduces the runs of a comparison to one pair per operation and
+// layout seed. The layout of a binary is fixed by its seed, so the runs
+// of one seed share its luck: repeating a seed narrows how well that one
+// layout is known, not how well the change is known, and the seed is the
+// unit the band counts. Per seed, the base value is the median of the
+// base runs and the head value that base times the median of the head ÷
+// base ratios of the passes that measured both (base and head of a pass
+// ran minutes apart, so the ratio carries no drift of the machine); a
+// seed without such passes takes the median of each side. A seed one
+// side lacks while the other side has runs of the operation has no pair
+// and is left out; an operation without any base run stays head-only.
+// Diagnostic runs are dropped.
+func seedPairs(samples []sample) []sample {
+	type passKey struct {
+		job  int64
+		pass int
+	}
+	type seedRuns struct {
+		base, head []sample
+		pairs      map[passKey][2]*sample
+	}
+	type leafRuns struct {
+		seeds   map[string]*seedRuns
+		hasBase bool
+	}
+	leaves := make(map[string]*leafRuns, 64)
+	for i := range samples {
+		sm := &samples[i]
+		if sm.isDiag() {
+			continue
+		}
+		lk := sm.Engine + "/" + sm.Object + "/" + sm.Op
+		l := leaves[lk]
+		if l == nil {
+			l = &leafRuns{seeds: make(map[string]*seedRuns, 16)}
+			leaves[lk] = l
+		}
+		sr := l.seeds[sm.Seed]
+		if sr == nil {
+			sr = &seedRuns{pairs: make(map[passKey][2]*sample, 4)}
+			l.seeds[sm.Seed] = sr
+		}
+		k := passKey{sm.JobID, sm.Pass}
+		p := sr.pairs[k]
+		if sm.Side == "head" {
+			sr.head = append(sr.head, *sm)
+			if p[1] == nil {
+				p[1] = sm
+			}
+		} else {
+			sr.base = append(sr.base, *sm)
+			l.hasBase = true
+			if p[0] == nil {
+				p[0] = sm
+			}
+		}
+		sr.pairs[k] = p
+	}
+	figures := []func(*sample) *float64{
+		func(s *sample) *float64 { return &s.Ns },
+		func(s *sample) *float64 { return &s.Bytes },
+		func(s *sample) *float64 { return &s.Allocs },
+		func(s *sample) *float64 { return &s.Cycles },
+		func(s *sample) *float64 { return &s.Instrs },
+	}
+	keys := make([]string, 0, len(leaves))
+	for k := range leaves {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]sample, 0, 2*len(keys)*16)
+	for _, lk := range keys {
+		l := leaves[lk]
+		seeds := make([]string, 0, len(l.seeds))
+		for seed := range l.seeds {
+			seeds = append(seeds, seed)
+		}
+		sort.Strings(seeds)
+		pass := 0
+		for _, seed := range seeds {
+			sr := l.seeds[seed]
+			if len(sr.head) == 0 || (l.hasBase && len(sr.base) == 0) {
+				continue
+			}
+			head := medianSample(sr.head, "head", pass)
+			if len(sr.base) > 0 {
+				base := medianSample(sr.base, "base", pass)
+				for _, fig := range figures {
+					b := *fig(&base)
+					if b == 0 {
+						continue
+					}
+					ratios := make([]float64, 0, len(sr.pairs))
+					for _, p := range sr.pairs {
+						if p[0] != nil && p[1] != nil && *fig(p[0]) != 0 {
+							ratios = append(ratios, *fig(p[1]) / *fig(p[0]))
+						}
+					}
+					if len(ratios) > 0 {
+						*fig(&head) = b * median(ratios)
+					}
+				}
+				out = append(out, base)
+			}
+			out = append(out, head)
+			pass++
+		}
+	}
+	return out
+}
+
+// medianSample folds the runs of one side, operation and seed into one:
+// the median of every figure, the steal summed.
+func medianSample(runs []sample, side string, pass int) sample {
+	m := runs[0]
+	m.Side, m.JobID, m.Pass = side, 0, pass
+	pick := func(f func(sample) float64) float64 {
+		vals := make([]float64, len(runs))
+		for i, sm := range runs {
+			vals[i] = f(sm)
+		}
+		return median(vals)
+	}
+	m.Ns = pick(func(sm sample) float64 { return sm.Ns })
+	m.Bytes = pick(func(sm sample) float64 { return sm.Bytes })
+	m.Allocs = pick(func(sm sample) float64 { return sm.Allocs })
+	m.Cycles = pick(func(sm sample) float64 { return sm.Cycles })
+	m.Instrs = pick(func(sm sample) float64 { return sm.Instrs })
+	m.Steal = 0
+	extra := make(map[string][]float64, 8)
+	for _, sm := range runs {
+		m.Steal += sm.Steal
+		if sm.Iters > 0 && sm.Iters < m.Iters {
+			m.Iters = sm.Iters
+		}
+		for key, v := range sm.Extra {
+			if key == "from" {
+				continue
+			}
+			extra[key] = append(extra[key], v)
+		}
+	}
+	m.Extra = nil
+	if len(extra) > 0 {
+		m.Extra = make(map[string]float64, len(extra))
+		for key, vals := range extra {
+			m.Extra[key] = median(vals)
+		}
+	}
+	return m
+}
+
+// summarizeRuns is the result of a comparison from its runs: one pair per
+// layout seed (seedPairs), folded per operation.
+func summarizeRuns(samples []sample) []result { return summarize(seedPairs(samples)) }
 
 // summarize folds the samples of a job into one result per leaf.
 func summarize(samples []sample) []result {

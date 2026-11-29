@@ -41,10 +41,19 @@ API.
   fail and holds nothing that cannot be rebuilt. 8 GB swap on the same
   NVMe.
 - Kernel command line (`extra=` in the domain config; the guest boots via
-  pygrub): `isolcpus=nohz,managed_irq,2-7 nohz_full=2-7 rcu_nocbs=2-7
-  transparent_hugepage=madvise` (no `domain` flag: the
+  pygrub, which reads the guest's `/boot/grub/grub.cfg`; `grub-pc` is
+  installed in the guest without a boot-sector install so the kernel
+  postinst regenerates that file and the newest kernel boots. Until
+  2026-11-04 the guest had only the static `menu.lst` xen-tools wrote at
+  creation, which pinned 6.12.111): `isolcpus=nohz,managed_irq,2-4 nohz_full=2-4
+  rcu_nocbs=2-4 transparent_hugepage=always clocksource=tsc tsc=reliable`
+  (no `domain` flag: the
   scheduler must still balance a benchmark process's threads across its
   cpuset, otherwise every thread stays on the cpu the process started on).
+  Before a reboot, compare `extra=` in the domain config with
+  `/proc/cmdline`: an edit of the config since the domain was created
+  takes effect with the next `xl create`, and `transparent_hugepage`
+  decides how the large heaps are backed.
   Everything else is kept off cpus 2-7 by `CPUAffinity=0 1` in
   `/etc/systemd/system.conf` (every service and their children), the
   `bench-irq-affinity` unit (interrupts, unbound kernel workqueues and the
@@ -66,10 +75,44 @@ API.
   Unmarshal of it, so its position used to swing samples by several
   percent), and the garbage an operation makes is reported exactly as B/op
   and allocs/op instead of as time.
-- `apt-daily`/`apt-daily-upgrade` timers and unattended-upgrades disabled;
+- `apt-daily`/`apt-daily-upgrade` and unattended-upgrades stay enabled,
+  like `prometheus-node-exporter` and its timers: they run on cpus 0-1
+  (`CPUAffinity=0 1` holds for every unit) and never on the benchmark
+  cpus. A kernel they install takes effect at the next boot only, and
+  with it whatever it changes in the absolute numbers (see "Boots").
   `/etc/sysctl.d/90-bench.conf`: `kernel.sched_autogroup_enabled=0`,
-  `vm.swappiness=1`, `kernel.perf_event_paranoid=1`, watchdogs off.
+  `vm.swappiness=1`, `kernel.perf_event_paranoid=1`, watchdogs off
+  (`kernel.watchdog`, `kernel.nmi_watchdog`, `kernel.soft_watchdog`).
 - Go 1.27.0 in `/usr/local/go`, `GOTOOLCHAIN=local`.
+
+### Boots
+
+Every job records the boot it ran in (`boot_id`). A boot can move the
+absolute values of every operation at once: the guest's memory is
+allocated anew (how much of it Xen backs with 2 MB pages), the kernel may
+be a newer one, the command line may differ. Within one boot the values
+are steady: over the first boot (2026-10-03 to 2026-11-04) the daily
+geomean of master's cycles per operation stayed within ±0.4% and the
+cycles per nanosecond at 3.584 GHz. Hence:
+
+- Comparisons inside a job are not affected: base and head of a pass run
+  minutes apart in the same boot, and a pair's runs pool through the
+  head ÷ base ratio of each pass.
+- One-sided jobs take base runs only from the same boot, and the noise
+  floor only compares runs of one boot.
+- A commit page compares runs of two commits made in different jobs: it
+  takes only the runs of the newest boot both commits were measured in,
+  and says so when they have none in common (the comparison then spans a
+  reboot and may show its shift as a change).
+- The repository and operations pages chart pooled values per commit
+  across boots: a step at a reboot date on every line at once is the
+  machine, not the code.
+
+After a reboot, check before trusting the numbers: `/proc/cmdline`,
+`/proc/irq/default_smp_affinity` (`03`), that the hardware counters count
+(`perf stat -e cycles true`; Xen needs `vpmu=1`), that the host's
+`xen-bench-host.service` ran (governor, turbo, C-states), and, once a day
+of runs exists, the absolute cycles of master against the previous boot.
 
 ## Payload (`/srv/benchd/res/real`, immutable)
 
@@ -160,7 +203,7 @@ Gloas type features) is measured on the packages it builds.
   own: with identical instruction counts such a deviation is a disturbance
   that lasted the whole run (host side, or kernel work on the core), and
   the second run is kept whatever it shows. The per-cpu watchdog timers
-  are off (`/etc/sysctl.d/91-bench-watchdog.conf`).
+  are off (`/etc/sysctl.d/90-bench.conf`).
 - Passes over the seeds, then further rounds, continue while the 15 minute
   measurement budget (+25%) allows; at least one pass per layout seed
   (`-min-passes`, default the number of seeds). Layout effects are real
@@ -169,38 +212,65 @@ Gloas type features) is measured on the packages it builds.
   the two sides are different binaries and each gets its own luck per
   seed, so the per-pass deltas of a pair scatter by several percent while
   two runs of one binary under one seed agree within 0.2%.
-- A result is therefore judged by pass: base and head of one pass are
-  linked with the same seed and measured minutes apart. The headline delta
-  is the median of the per-pass deltas, so one layout under which a side
-  runs far off does not move it. A result is a change when that median
-  lies outside its band and at least three quarters of the passes point
-  the same way; the band is the larger of the operation's noise floor and
-  twice the standard error of the per-pass deltas. Engine geomeans are
-  built from the medians. The mean, the 95% interval and the range of the
-  passes stay available per result.
-- A rerun of a pair (idle refinement, the periodic noise and reference
-  jobs) measures under the next of four sets of seeds (each seed moved on
-  by a thousand) and pools with the earlier runs, so the result of a pair
-  covers more layouts with every run. A cached build links the new seeds
+- A result is therefore judged by layout seed: base and head of one pass
+  are linked with the same seed and measured minutes apart. The runs of
+  one seed are folded into one pair first (`seedPairs`): the base is the
+  median of the seed's base runs, the head that base times the median
+  head ÷ base ratio of the seed's passes. A seed fixes the layout, so its
+  repeats tell how well that one layout is known, not the change: on a
+  real pair the per-seed deltas scatter about three times as much as two
+  runs of one seed (FuluState Unmarshal: 9.4% against 0.4%), and counting
+  every run as independent made the band about three times too narrow
+  once a pair had been refined. The headline delta is the median of the
+  per-seed deltas, so one layout under which a side runs far off does not
+  move it. A result is a change when that median lies outside its band
+  and at least three quarters of the seeds point the same way; the band
+  is the larger of the operation's noise floor and twice the standard
+  error of the per-seed deltas. Engine geomeans are built from the
+  medians. The mean, the 95% interval and the range over the seeds stay
+  available per result. Within one job a seed is one pass (more when the
+  budget allows further rounds); its page shows that job alone, while the
+  check, the comment and the stored results of a job pool every run of
+  its pair.
+- A rerun of a pair (idle refinement, the first runs of a pull request
+  head) measures under the next of sixteen sets of seeds (each seed moved
+  on by a thousand times the set) and pools with the earlier runs, so the
+  result of a pair covers four more layouts with every run, up to 64.
+  After that two runs in a row share a set: those repeats are the
+  self-comparisons of the noise floor. A cached build links the new seeds
   on demand.
+- How reliable that is, measured on the first boot: pairs of commits
+  that build the same code (dependabot pull requests touching only the
+  examples and CI, whose binaries still differ in layout) showed no
+  change in any of 172 operations on their pooled pages; a single job of
+  four seeds marked about one operation in forty as changed. A verdict
+  rests on a pooled result, which is why a new pull request head gets
+  four runs at once.
 - Per leaf and metric (ns/op, cycles/op, instructions/op, B/op,
   allocs/op): mean, median and CV per side, delta of means with 95% Welch
   interval and p-value, delta of medians. Cycles and instructions come from
   the hardware counters of the measured thread (user mode only, switched
-  with the benchmark timer, so the untimed collections are excluded). On
-  this VM the clock of the benchmark core wanders between about 3.0 and
-  3.65 GHz with the moment and the instruction mix (the hypervisor grants
-  it), so wall time of the same binary moves by several percent while
-  cycles per op repeat within about 0.5% for the large operations and
-  instructions per op are identical to five digits. Cycles are therefore
-  the headline metric in the UI; time stays a tab away.
+  with the benchmark timer, so the untimed collections are excluded).
+  With the host's clock fixed the benchmark core runs at a steady
+  3.58 GHz (cycles per nanosecond of every run of the first boot); before
+  that the hypervisor let it wander between about 3.0 and 3.65 GHz. Cycles
+  stay the headline metric in the UI, as they do not depend on the clock;
+  time stays a tab away.
 
 ### Further figures per run
 
 - **Kind of a change.** A marked change is labelled `code` when the
-  instructions per operation moved by 0.5% or more (the code does
-  different work) and `same work` when only its cycles did (layout, cache
-  or branch behaviour).
+  instructions per operation moved (the code does different work) and
+  `same work` when only its cycles did (layout, cache or branch
+  behaviour). The instructions follow the layout a little (alignment
+  padding inside loops is executed), so two binaries of the same code
+  differ by tenths of a percent under one seed and the other way under
+  the next; small operations also repeat their count less exactly. The
+  instructions therefore pass the test of the cycles: the per-seed median
+  beyond its band, three quarters of the seeds agreeing, with twice the
+  operation's instruction noise (at least 0.5%) as the floor. With a fixed
+  0.5% threshold half the single jobs of unchanged code carried a false
+  `code` label.
 - **Counter pairs.** The machine runs four hardware counters at once.
   Next to cycles and instructions every run counts one of two pairs,
   alternating by pass: branch misses and L2 data misses, or frontend
@@ -313,20 +383,28 @@ measures its head, and its base when it has one.
   page faults on the same leaves.
 - Idle time refines what was measured before (`benchd/idle.go`). Every
   commit worth another run is a candidate with a weight: the head of an
-  open pull request 8, each of its earlier heads half of the one above
-  (4, 2, 1, then none); a library's latest release 6 and the head of its
-  main branch 4, with the commits below that head of the mirrored library
-  halving in the same way; times the library's own weight (`Weight` in
-  its definition, 1 for all today). The scheduler takes the candidate with
-  the fewest runs in the last 48 hours per unit of weight; among equals
-  the library that ran longest ago, and of it the commit that ran longest
-  ago. A commit without a finished job of the current harness version is
-  no candidate (its first job is still to come, or it does not build).
+  open pull request 8 (from a fork too, once a maintainer approved it:
+  every build runs in the sandbox), each of its earlier heads half of the
+  one above (4, 2, 1, then none); a library's latest release 6 and the
+  head of its main branch 4, with the commits below that head of the
+  mirrored library halving in the same way; times the library's own
+  weight (`Weight` in its definition, 1 for all today). A pull request
+  head that changes nothing the harness builds is no candidate (see
+  "Scheduling"). The scheduler takes, first among the comparisons that
+  have not seen all sixteen seed sets yet, the candidate with the fewest
+  runs in the last 48 hours per unit of weight; among equals the library
+  that ran longest ago, and of it the commit that ran longest ago. Every
+  fourth planned run goes to a saturated comparison instead (its repeated
+  seed sets feed the noise floor). A commit without a finished job of the
+  current harness version is no candidate (its first job is still to
+  come, or it does not build).
 - The noise floor comes from self-comparisons (`benchd/noise.go`): two
   runs of one commit under the same layout seeds in different jobs of the
   same harness version, machine and boot, which idle refinement produces
-  when a seed set comes round again, and jobs that measured one commit on
-  both sides. The newest 40 count. No job is scheduled for it.
+  once a comparison repeats its seed sets, and jobs that measured one
+  commit on both sides. The newest 40 count. No job is scheduled for it.
+  Per operation it gives the floor of the cycles (p95 of |Δ|) and of the
+  instructions (the `code` label, see "Kind of a change").
 - A refinement run measures one pass per layout seed, with the next seed
   set of that commit or pair; its runs are pooled with the earlier ones.
 - One-sided jobs (`-one-sided`): a job with a base measures its head and
@@ -353,13 +431,32 @@ measures its head, and its base when it has one.
 - Afterwards: every new first-parent commit on master against its parent
   (up to 10 per push); any other branch tip against its merge base with the
   pull request base (open pull requests are looked up on GitHub) or master.
-- Idle: the machine never waits. The rotation is master against itself
-  (noise floor), a refinement run, master against the latest release tag,
-  another refinement run. A refinement run repeats the finished commit
-  comparison with the fewest runs so far; its samples are stored as a new
-  job and the pair's results are recomputed from all runs pooled (the
-  fixed iteration counts make the samples compatible), so every rerun
-  tightens the intervals of that comparison and spreads it over time.
+  A branch pushed before its pull request was opened is measured as a
+  branch; once the pull request appears, its jobs take its number, so
+  they count as its heads (page, comment, refinement).
+- A pull request head whose diff against its base touches only what the
+  harness never builds (`.github/`, `examples/` (modules of their own),
+  `docs/`, `testdata/`, `*.md`, `*_test.go`, LICENSE and repository
+  configuration; `unmeasuredPaths` in `benchd/git.go`) is not measured:
+  its job is recorded as skipped and its check says "Nothing to measure".
+  Such pull requests (dependabot's) used to take a third of the idle time
+  comparing a binary with itself.
+- The first job of a new pull request head is followed at once by three
+  refinement runs of the same pair (`prFirstRuns`: sixteen seeds in all)
+  at the priority of ordinary jobs; the comment is updated after each. A
+  newer push supersedes them like any queued job of the branch.
+- When the harness version changes, the current head of every open pull
+  request whose last job is of an earlier version is queued again against
+  the same base: runs of different versions do not pool, and without a
+  job of the current version a head would have no numbers and no
+  refinement. Targets are queued again the same way.
+- Idle: the machine never waits. Idle time is refinement runs: each
+  repeats a finished comparison chosen as described under "Libraries and
+  targets"; its samples are stored as a new job and the pair's results
+  are recomputed from all runs pooled (the fixed iteration counts make
+  the samples compatible), so every rerun adds layouts to that comparison
+  and spreads it over time. `kind=noise` jobs (master against itself) are
+  only queued by hand or to qualify a worker.
 - Idle time is planned ahead: when nothing waits, the refinement runs of
   the next six hours are queued together (behind any job that arrives
   meanwhile), so the queue shows what the machine will do. No run follows
@@ -402,7 +499,10 @@ routes:
   GitHub mark next to a commit, a repository or a pull request.
 - `#/repos`: every library in a box of its own with its repository, its
   targets, the five newest commits of its main branch and the number of
-  its open pull requests. `#/repo/<library>`: all of them,
+  its open pull requests. A target whose newest job did not measure it
+  (its build fails, or the adapter cannot build that version of the
+  library) is marked "not measured" with the reason: it gets no numbers
+  and no refinement until the adapter or the target changes. `#/repo/<library>`: all of them,
   200 a page, each with its age, its tags and, when measured, the change per engine
   against the measured commit before it (from the pooled values of both,
   within one harness version), and charts with one line per operation: its
@@ -461,8 +561,10 @@ routes:
   was measured for; for a release the release before it; otherwise the
   library's latest release. The runs of the two commits are paired by
   layout seed (per seed the median of each side's runs); a seed only one
-  of them was run under has no pair. Refinement runs of either commit
-  sharpen the page of every commit compared with it.
+  of them was run under has no pair. Only the runs of the newest boot both
+  commits were measured in count; when they share none, all count and the
+  page says the comparison spans a reboot (see "Boots"). Refinement runs
+  of either commit sharpen the page of every commit compared with it.
 
 ## Processes
 
@@ -518,9 +620,12 @@ lists every runner with its state.
 
 - A GitHub App reports every commit job as a check run named `benchmark`
   on its head commit: queued, in progress with the provisional tables
-  after every pass, completed with conclusion `neutral` (the check
-  informs, it never fails a commit). A job superseded by a newer push
-  closes as `skipped`. Settings come from the daemon's environment file:
+  after every pass, completed with conclusion `success` for a measured
+  pull request and `neutral` otherwise (the check informs, it never fails
+  a commit); the completed check and the pull request's comment carry the
+  results pooled over every run of the pair. A job superseded by a newer
+  push closes as `skipped`; a head with nothing to measure as `neutral`,
+  "Nothing to measure". Settings come from the daemon's environment file:
   `PUBLIC_URL`, `GH_APP_ID`, `GH_INSTALLATION_ID`, `GH_APP_KEY` (path of
   the private key). Without them no check is written.
 - A new head of a branch marks that branch's queued jobs as skipped; the
@@ -532,7 +637,11 @@ lists every runner with its state.
   processes without any network. A head is measured when the repository's
   own rule for forks let it through: GitHub ran the workflows for it (the
   author is known to the repository, or a maintainer approved the run
-  there). A run that still waits for that approval does not count. A
+  there). A run that still waits for that approval does not count. An
+  approved head is a pull request head like any other: refined in idle
+  time and measured again after a harness change. Its commit is fetched
+  into `refs/pr/<n>`, which the mirror's pruning fetch removes again; a
+  head whose commit is gone is fetched anew before a run is planned. A
   maintainer can also approve a specific head directly:
   - apply the label `benchmark` (`-approve-label`). The App's webhook
     (`/webhook`, signed with `GH_APP_WEBHOOK_SECRET`, event "Pull

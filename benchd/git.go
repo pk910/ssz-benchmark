@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -102,6 +103,56 @@ func (g *gitRepo) revParse(ref string) (string, error) {
 
 func (g *gitRepo) mergeBase(a, b string) (string, error) {
 	return g.run("merge-base", a, b)
+}
+
+// unmeasuredPaths are the parts of the library's repository the harness
+// never builds: CI, documentation, the examples (modules of their own),
+// tests and their data. A change confined to them leaves every benchmark
+// binary as it was.
+var unmeasuredPaths = struct{ prefixes, suffixes, names []string }{
+	prefixes: []string{".github/", "examples/", "docs/", "testdata/"},
+	suffixes: []string{".md", "_test.go"},
+	names:    []string{"LICENSE", ".gitignore", ".gitattributes", ".golangci.yml", ".golangci.yaml", "codecov.yml", ".editorconfig"},
+}
+
+// unmeasured reports whether a path of the repository is outside what the
+// harness builds.
+func unmeasured(path string) bool {
+	for _, p := range unmeasuredPaths.prefixes {
+		if strings.HasPrefix(path, p) {
+			return true
+		}
+	}
+	for _, s := range unmeasuredPaths.suffixes {
+		if strings.HasSuffix(path, s) {
+			return true
+		}
+	}
+	if strings.Contains(path, "/testdata/") {
+		return true
+	}
+	base := path[strings.LastIndex(path, "/")+1:]
+	return slices.Contains(unmeasuredPaths.names, base)
+}
+
+// measuredChange reports whether head changes anything the harness builds
+// against base, and returns the changed paths when it does not.
+func (g *gitRepo) measuredChange(base, head string) (bool, []string, error) {
+	out, err := g.run("diff", "--name-only", "--no-renames", base, head)
+	if err != nil {
+		return true, nil, err
+	}
+	var paths []string
+	for _, p := range strings.Split(out, "\n") {
+		if p = strings.TrimSpace(p); p == "" {
+			continue
+		}
+		if !unmeasured(p) {
+			return true, nil, nil
+		}
+		paths = append(paths, p)
+	}
+	return false, paths, nil
 }
 
 // firstParentLog lists the newest n first-parent commits from sha, newest first.
@@ -231,6 +282,15 @@ type pullRequest struct {
 	HeadSHA string
 	BaseRef string
 	Title   string
+	Fork    bool // the head lives in another repository (HeadRef is owner:branch)
+}
+
+// short is the abbreviated form of a commit hash.
+func short(sha string) string {
+	if len(sha) > 12 {
+		return sha[:12]
+	}
+	return sha
 }
 
 // prCache polls the open pull requests of the repository.
@@ -489,13 +549,17 @@ type scheduler struct {
 	// forkChecked is when the workflow runs of a fork's head were last
 	// looked up.
 	forkChecked map[string]time.Time
-	runner      *runner        // publishes the fetch status with its own
-	checks      *checkReporter // nil without a GitHub App
-	ready       chan struct{}  // closed after the first fetch
-	readyOnce   sync.Once
-	mu          sync.Mutex
-	lastFetch   time.Time
-	lastErr     string
+	// measuredMemo caches whether a pair changes anything the harness
+	// builds (base|head -> true when it does).
+	measuredMu   sync.Mutex
+	measuredMemo map[string]bool
+	runner       *runner        // publishes the fetch status with its own
+	checks       *checkReporter // nil without a GitHub App
+	ready        chan struct{}  // closed after the first fetch
+	readyOnce    sync.Once
+	mu           sync.Mutex
+	lastFetch    time.Time
+	lastErr      string
 }
 
 func (s *scheduler) loop(ctx context.Context) {
@@ -581,6 +645,7 @@ func (s *scheduler) tick(ctx context.Context) {
 		}
 	}
 	s.enqueueForkPRs(ctx)
+	s.requeueOpenPRs()
 	// The targets come after the commits of the mirrored library are
 	// queued: a new head of its main branch has its commit job by now and
 	// needs no second one as a target.
@@ -649,6 +714,13 @@ func (s *scheduler) enqueueForkPRs(ctx context.Context) {
 			}
 			j := &job{Kind: kindCommit, Branch: branch, HeadSHA: sha, HeadDesc: s.git.describe(sha), BaseSHA: baseSHA, BaseRef: pr.BaseRef,
 				BaseDesc: s.git.describe(baseSHA), PR: pr.Number, Priority: 1, Note: fmt.Sprintf("fork %s, measuring approved by %s", pr.Label, by)}
+			if skipped, err := s.skipUnmeasured(j); err != nil || skipped {
+				if err != nil {
+					log.Printf("fork #%d: %v", pr.Number, err)
+				}
+				_ = s.db.markRef(branch, sha)
+				continue
+			}
 			log.Printf("queue fork #%d %s (%s) against %s, approved by %s", pr.Number, sha[:12], pr.Label, baseSHA[:12], by)
 			if err := s.db.insertJob(j); err != nil {
 				log.Printf("fork #%d: %v", pr.Number, err)
@@ -770,6 +842,12 @@ func (s *scheduler) enqueueBranchTip(ref, sha string) error {
 	if exists, err := s.db.hasJobFor(sha, baseSHA); err != nil || exists {
 		return err
 	}
+	if skipped, err := s.skipUnmeasured(j); err != nil || skipped {
+		if err == nil {
+			_, err = s.db.supersedeQueued(ref, sha)
+		}
+		return err
+	}
 	// A newer head makes the branch's waiting jobs pointless; the one
 	// running finishes and stays as a point in the branch's history.
 	if skipped, err := s.db.supersedeQueued(ref, sha); err != nil {
@@ -784,6 +862,19 @@ func (s *scheduler) enqueueBranchTip(ref, sha string) error {
 // resolvePRs fills the pull request of main-branch commit jobs that have
 // none from the commit's full subject (a squash merge ends in "(#N)").
 func (s *scheduler) resolvePRs() {
+	// A branch pushed before its pull request was opened was measured as a
+	// branch: its jobs take the pull request's number, so that they count
+	// as its heads (its page, its comment, idle refinement).
+	for _, pr := range s.prs.openPRs() {
+		if pr.Fork {
+			continue
+		}
+		if n, err := s.db.linkBranchJobs(subjectDynSSZ, pr.HeadRef, pr.Number); err != nil {
+			log.Printf("link %s to #%d: %v", pr.HeadRef, pr.Number, err)
+		} else if n > 0 {
+			log.Printf("%s: %d job(s) linked to pull request #%d", pr.HeadRef, n, pr.Number)
+		}
+	}
 	jobs, err := s.db.listJobs(1<<30, kindCommit)
 	if err != nil {
 		return
@@ -795,6 +886,97 @@ func (s *scheduler) resolvePRs() {
 		if n := prNumber(s.git.subject(j.HeadSHA)); n > 0 {
 			_ = s.db.setJobPR(j.ID, n)
 		}
+	}
+}
+
+// measured reports whether head changes anything the harness builds
+// against base; a lookup that fails counts as a change.
+func (s *scheduler) measured(base, head string) bool {
+	if s.git == nil {
+		return true
+	}
+	key := base + "|" + head
+	s.measuredMu.Lock()
+	defer s.measuredMu.Unlock()
+	if v, ok := s.measuredMemo[key]; ok {
+		return v
+	}
+	changed, _, err := s.git.measuredChange(base, head)
+	if err != nil {
+		log.Printf("diff %s..%s: %v", short(base), short(head), err)
+		return true
+	}
+	if s.measuredMemo == nil {
+		s.measuredMemo = make(map[string]bool, 64)
+	}
+	s.measuredMemo[key] = changed
+	return changed
+}
+
+// unmeasuredNote marks a job that was not run because its head changes
+// nothing the harness builds.
+const unmeasuredNote = "nothing to measure: the change touches only files the benchmarks do not build"
+
+// skipUnmeasured records a pull request head that changes nothing the
+// harness builds as a skipped job, so that its check says why no numbers
+// come, and reports whether it did.
+func (s *scheduler) skipUnmeasured(j *job) (bool, error) {
+	if s.git == nil {
+		return false, nil
+	}
+	changed, paths, err := s.git.measuredChange(j.BaseSHA, j.HeadSHA)
+	if err != nil || changed {
+		return false, nil
+	}
+	if len(paths) > 6 {
+		paths = append(paths[:6], "…")
+	}
+	j.Note = unmeasuredNote + " (" + strings.Join(paths, ", ") + ")"
+	if err := s.db.insertJob(j); err != nil {
+		return false, err
+	}
+	if err := s.db.finishJob(j.ID, stateSkipped, 0, "", 0); err != nil {
+		return false, err
+	}
+	log.Printf("%s %s: %s", j.Branch, short(j.HeadSHA), j.Note)
+	s.checks.syncJob(j.ID)
+	return true, nil
+}
+
+// requeueOpenPRs measures the current head of every open pull request again
+// when the harness version changed since: runs of different versions are
+// not combined, so without a job of the current version the head would
+// have no numbers and no refinement. The job repeats the head's last
+// comparison (same base); a head that changes nothing measured is left.
+func (s *scheduler) requeueOpenPRs() {
+	own := subjectByName(subjectDynSSZ)
+	hash, err := subjectHash(s.cfg.harnessDir, own)
+	if err != nil {
+		return
+	}
+	for _, pr := range s.prs.openPRs() {
+		heads, err := s.db.prHeads(pr.Number)
+		if err != nil || len(heads) == 0 {
+			continue
+		}
+		last := heads[0]
+		if last.HeadSHA != pr.HeadSHA || last.Subject != own.Name {
+			continue // the current head has its first job still to come
+		}
+		if ok, err := s.db.hasCurrentJob(own.Name, last.HeadSHA, last.BaseSHA, hash); err != nil || ok {
+			continue
+		}
+		if !s.measured(last.BaseSHA, last.HeadSHA) || !s.haveCommit(pr, last.HeadSHA) {
+			continue
+		}
+		j := &job{Kind: kindCommit, Subject: own.Name, Branch: last.Branch, HeadSHA: last.HeadSHA, HeadDesc: last.HeadDesc,
+			BaseSHA: last.BaseSHA, BaseRef: last.BaseRef, BaseDesc: last.BaseDesc, PR: pr.Number,
+			Note: "measured again: the harness changed since its last job"}
+		if err := s.db.insertJob(j); err != nil {
+			log.Printf("requeue #%d: %v", pr.Number, err)
+			continue
+		}
+		log.Printf("queue #%d %s again against %s: harness %s has no job of it", pr.Number, short(last.HeadSHA), short(last.BaseSHA), hash)
 	}
 }
 

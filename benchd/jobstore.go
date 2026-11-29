@@ -237,16 +237,37 @@ func (s *localStore) interrupted(id int64) error {
 }
 
 // seedSets is how many sets of layout seeds reruns of a pair rotate
-// through before they repeat.
-const seedSets = 4
+// through before they repeat. The layout of a binary is the larger part of
+// what a comparison does not know (the same change differs by several
+// percent between seeds, two runs of one seed agree within tenths), so
+// every rerun of a pair measures new layouts until the pair has seen
+// seedSets of them; only then do the sets come round again, and those
+// repeats are the self-comparisons the noise floor is made of. The idle
+// scheduler counts a pair with that many runs as saturated (idle.go).
+const seedSets = 16
+
+// seedSetOf is the seed set of a pair's run after the given number of
+// earlier runs: a new one for each of the first seedSets runs; then two
+// runs in a row share one, so the repeat that feeds the noise floor
+// follows within hours, not after another full round.
+func seedSetOf(runs int) int {
+	if runs < seedSets {
+		return runs
+	}
+	return (runs / 2) % seedSets
+}
 
 // seedsFor picks the layout seeds of a run: the configured ones for the
-// first run of a pair, and for every rerun the next set (each seed moved
-// on by a thousand), so the pooled result of a pair covers more layouts
-// with every run instead of measuring the same four again.
+// first run of a pair (set 0), for every other set each seed moved on by a
+// thousand times the set, so the pooled result of a pair covers more
+// layouts with every run instead of measuring the same ones again.
 func (s *localStore) seedsFor(j *job) []string {
 	runs, err := s.db.pairRuns(j.HeadSHA, j.BaseSHA, j.Runner)
-	if err != nil || runs%seedSets == 0 {
+	if err != nil {
+		return nil
+	}
+	set := seedSetOf(runs)
+	if set == 0 {
 		return nil
 	}
 	seeds := make([]string, 0, len(s.sched.cfg.seeds))
@@ -255,7 +276,7 @@ func (s *localStore) seedsFor(j *job) []string {
 		if err != nil {
 			return nil
 		}
-		seeds = append(seeds, strconv.Itoa(n+1000*(runs%seedSets)))
+		seeds = append(seeds, strconv.Itoa(n+1000*set))
 	}
 	return seeds
 }
@@ -305,7 +326,7 @@ func (s *localStore) finish(id int64, passes int, errText string, seconds float6
 		}
 		_ = s.db.setJobNote(id, note)
 	}
-	results := summarize(pooled)
+	results := summarizeRuns(pooled)
 	if err := s.db.replaceResults(id, results); err != nil {
 		return err
 	}
@@ -320,6 +341,39 @@ func (s *localStore) finish(id int64, passes int, errText string, seconds float6
 	}
 	if j.Kind == kindNoise && j.Runner != s.local && j.Runner != "" {
 		s.qualify(j, results)
+	}
+	if err := s.queueFirstRuns(j); err != nil {
+		log.Printf("job %d: first runs: %v", id, err)
+	}
+	return nil
+}
+
+// prFirstRuns is how many runs a new head of a pull request gets right
+// after its first job, ahead of idle time: one per seed set until the
+// comparison has seen a set of layouts its verdict can rest on (a single
+// job's four layouts mark about one operation in forty as changed when
+// nothing changed). The pull request's comment is updated after each.
+const prFirstRuns = 4
+
+// queueFirstRuns queues the further first runs of a pull request head
+// whose first job just finished. They are refinement runs at the priority
+// of ordinary jobs: they give way to a new push, run before the planned
+// idle time, and a newer head of the branch supersedes them.
+func (s *localStore) queueFirstRuns(j *job) error {
+	if j.Kind != kindCommit || j.PR == 0 || j.Refinement || j.BaseSHA == "" || j.Subject != subjectDynSSZ {
+		return nil
+	}
+	runs, err := s.db.pairRuns(j.HeadSHA, j.BaseSHA, j.Runner)
+	if err != nil {
+		return err
+	}
+	for n := runs; n < prFirstRuns; n++ {
+		r := &job{Kind: kindCommit, Subject: j.Subject, Branch: j.Branch, HeadSHA: j.HeadSHA, HeadDesc: j.HeadDesc,
+			BaseSHA: j.BaseSHA, BaseRef: j.BaseRef, BaseDesc: j.BaseDesc, PR: j.PR, Runner: j.Runner,
+			Refinement: true, Note: fmt.Sprintf("refinement run: first runs of a pull request head (%d of %d)", n+1, prFirstRuns)}
+		if err := s.db.insertJob(r); err != nil {
+			return err
+		}
 	}
 	return nil
 }

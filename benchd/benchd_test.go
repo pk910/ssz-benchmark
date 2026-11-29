@@ -337,7 +337,21 @@ func TestSeedRotation(t *testing.T) {
 	cfg := &config{seeds: []string{"101", "202", "303", "404"}, name: "ctl"}
 	st := &localStore{db: db, sched: &scheduler{cfg: cfg}, local: "ctl"}
 	j := &job{Kind: kindCommit, Branch: "b", HeadSHA: strings.Repeat("a", 40), BaseSHA: strings.Repeat("b", 40), Runner: "ctl"}
-	want := [][]string{nil, {"1101", "1202", "1303", "1404"}, {"2101", "2202", "2303", "2404"}, {"3101", "3202", "3303", "3404"}, nil}
+	// A new set for each of the first seedSets runs, then two runs in a
+	// row share one (the repeats the noise floor is made of).
+	set := func(k int) []string {
+		if k == 0 {
+			return nil
+		}
+		return []string{strconv.Itoa(101 + 1000*k), strconv.Itoa(202 + 1000*k), strconv.Itoa(303 + 1000*k), strconv.Itoa(404 + 1000*k)}
+	}
+	var want [][]string
+	for run := 0; run < seedSets+4; run++ {
+		want = append(want, set(seedSetOf(run)))
+	}
+	if seedSetOf(seedSets-1) != seedSets-1 || seedSetOf(seedSets) != seedSetOf(seedSets+1) || seedSetOf(seedSets+2) == seedSetOf(seedSets) {
+		t.Fatalf("rotation: %d %d %d %d", seedSetOf(seedSets-1), seedSetOf(seedSets), seedSetOf(seedSets+1), seedSetOf(seedSets+2))
+	}
 	for run, w := range want {
 		if got := st.seedsFor(j); strings.Join(got, ",") != strings.Join(w, ",") {
 			t.Fatalf("run %d: seeds %v, want %v", run, got, w)

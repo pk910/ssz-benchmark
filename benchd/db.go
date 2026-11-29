@@ -3,10 +3,13 @@ package main
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -375,15 +378,16 @@ func openDB(path string) (*store, error) {
 		}
 	}
 	s := &store{db: db, dataDir: filepath.Dir(path)}
-	if err := s.refreshResults("results:threads"); err != nil {
+	if err := s.refreshResults("results:seed-pairs"); err != nil {
 		return nil, err
 	}
 	return s, nil
 }
 
 // refreshResults recomputes the results of every finished job once per
-// schema change named by key, pooled with the earlier runs of the pair as
-// at the time the job finished, so columns added later are filled.
+// schema or method change named by key, pooled with the earlier runs of
+// the pair as at the time the job finished. Each pair is read once, its
+// jobs in order, so a pair with many runs costs one pass over them.
 func (s *store) refreshResults(key string) error {
 	if v, _ := s.getKV(key); v != "" {
 		return nil
@@ -392,31 +396,42 @@ func (s *store) refreshResults(key string) error {
 	if err != nil {
 		return err
 	}
+	type pairKey struct{ head, base, harness, runner string }
+	pairs := make(map[pairKey][]*job, len(jobs))
+	order := make([]pairKey, 0, len(jobs))
 	for _, j := range jobs {
 		if j.State != stateDone {
 			continue
 		}
-		pooled, err := s.samplesFor(j.ID)
-		if err != nil {
-			return err
+		k := pairKey{j.HeadSHA, j.BaseSHA, j.Harness, j.Runner}
+		if _, ok := pairs[k]; !ok {
+			order = append(order, k)
 		}
-		ids, _ := s.pairJobIDs(j.HeadSHA, j.BaseSHA, j.Harness, j.Runner)
-		for _, id := range ids {
-			if id >= j.ID {
-				continue
-			}
-			prev, err := s.samplesFor(id)
+		pairs[k] = append(pairs[k], j)
+	}
+	start := time.Now()
+	done := 0
+	for _, k := range order {
+		group := pairs[k]
+		sort.Slice(group, func(a, b int) bool { return group[a].ID < group[b].ID })
+		var pooled []sample
+		for _, j := range group {
+			samples, err := s.samplesFor(j.ID)
 			if err != nil {
 				return err
 			}
-			pooled = append(pooled, prev...)
+			pooled = append(pooled, samples...)
+			if len(pooled) == 0 {
+				continue
+			}
+			if err := s.replaceResults(j.ID, summarizeRuns(pooled)); err != nil {
+				return err
+			}
+			done++
 		}
-		if len(pooled) == 0 {
-			continue
-		}
-		if err := s.replaceResults(j.ID, summarize(pooled)); err != nil {
-			return err
-		}
+	}
+	if done > 0 {
+		log.Printf("results recomputed (%s): %d jobs in %d pairs, %s", key, done, len(order), time.Since(start).Round(time.Second))
 	}
 	return s.setKV(key, time.Now().UTC().Format(time.RFC3339))
 }
@@ -800,6 +815,71 @@ func (s *store) maxJobID() (int64, error) {
 }
 
 // pairRuns counts the finished runs of a pair on a machine.
+// targetBroken returns why the newest job of a library's commit did not
+// measure it, or "" when it did (or none ran yet).
+func (s *store) targetBroken(subject, sha string) string {
+	var state, note, errText string
+	err := s.db.QueryRow(`SELECT state, note, error FROM jobs WHERE subject = ? AND head_sha = ? AND state IN (?, ?, ?) ORDER BY id DESC LIMIT 1`,
+		subject, sha, stateDone, stateFailed, stateSkipped).Scan(&state, &note, &errText)
+	if err != nil || state == stateDone {
+		return ""
+	}
+	if state == stateSkipped && !strings.Contains(note, "cannot build") {
+		return "" // superseded, not broken
+	}
+	why := note
+	if why == "" {
+		why = errText
+	}
+	if len(why) > 300 {
+		why = why[:300] + "…"
+	}
+	return why
+}
+
+// jobBoots returns the boot each of the given jobs ran in.
+func (s *store) jobBoots(ids []int64) (map[int64]string, error) {
+	out := make(map[int64]string, len(ids))
+	for _, id := range ids {
+		var boot string
+		err := s.db.QueryRow(`SELECT boot_id FROM jobs WHERE id = ?`, id).Scan(&boot)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("boot of job %d: %w", id, err)
+		}
+		out[id] = boot
+	}
+	return out, nil
+}
+
+// hasCurrentJob reports whether a pair has a job that counts for the
+// given harness version: one waiting or running (its harness is set when
+// it starts), or one that finished, failed or was skipped with it.
+func (s *store) hasCurrentJob(subject, headSHA, baseSHA, harness string) (bool, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM jobs WHERE subject = ? AND kind = ? AND head_sha = ? AND base_sha = ? AND (state IN (?, ?) OR harness = ?)`,
+		subject, kindCommit, headSHA, baseSHA, stateQueued, stateRunning, harness).Scan(&n)
+	return n > 0, err
+}
+
+// pairRunsWith counts the finished jobs of a pair with a harness version
+// on a runner; an empty base counts the head-only runs of a commit.
+func (s *store) pairRunsWith(subject, headSHA, baseSHA, harness, runner string) (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM jobs WHERE state = ? AND subject = ? AND head_sha = ? AND base_sha = ? AND harness = ? AND runner = ?`,
+		stateDone, subject, headSHA, baseSHA, harness, runner).Scan(&n)
+	return n, err
+}
+
+// linkBranchJobs gives the commit jobs of a branch that were queued
+// before its pull request was opened the pull request's number.
+func (s *store) linkBranchJobs(subject, branch string, pr int) (int64, error) {
+	res, err := s.db.Exec(`UPDATE jobs SET pr = ? WHERE subject = ? AND kind = ? AND branch = ? AND pr = 0`, pr, subject, kindCommit, branch)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 func (s *store) pairRuns(headSHA, baseSHA, runner string) (int, error) {
 	var n int
 	err := s.db.QueryRow(`SELECT COUNT(*) FROM jobs WHERE state = ? AND head_sha = ? AND base_sha = ? AND runner = ?`, stateDone, headSHA, baseSHA, runner).Scan(&n)

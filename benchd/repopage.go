@@ -58,7 +58,14 @@ type repoCommit struct {
 	Values [][2]float64 `json:",omitempty"`
 }
 
-type repoTarget struct{ Name, Label, SHA string }
+type repoTarget struct {
+	Name, Label, SHA string
+	// Broken is why the newest job of the target's commit did not
+	// measure it (a build that fails, an adapter that cannot build that
+	// version), "" when it did: such a target gets no numbers, and idle
+	// time skips it, until the adapter or the target changes.
+	Broken string
+}
 
 // repoPR is an open pull request of the mirrored library with its head
 // compared against the head of the main branch (from the pooled values of
@@ -209,6 +216,9 @@ func (w *webServer) repoView(sub *subject, offset, limit int, steps bool) (*repo
 		}
 	}
 	rows.Close()
+	for i := range v.Targets {
+		v.Targets[i].Broken = w.db.targetBroken(sub.Name, v.Targets[i].SHA)
+	}
 	sort.Slice(v.Targets, func(a, b int) bool { return v.Targets[a].Name < v.Targets[b].Name })
 	branch := ""
 	for _, t := range sub.Targets {
