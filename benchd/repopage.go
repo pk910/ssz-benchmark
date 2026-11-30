@@ -50,11 +50,14 @@ type repoCommit struct {
 	Skipped  int
 	Engines  []repoEngine
 	// Steps holds per leaf of the page the ratio to the commit before it,
-	// of time and of cycles; zero where one of the two has no value.
+	// of time and of cycles: the median over the layout seeds both were
+	// run under. Zero where the two share no seed.
 	Steps [][2]float64 `json:",omitempty"`
 	// Values holds per leaf of the page the commit's own time and cycles
 	// per operation (ns, cycles), of the newest harness version it was
-	// measured with; zero where it has none.
+	// measured with; zero where it has none. The values of the commits of
+	// a page differ by their steps, not by the layouts each happened to
+	// be run under (chainCommits).
 	Values [][2]float64 `json:",omitempty"`
 }
 
@@ -68,8 +71,8 @@ type repoTarget struct {
 }
 
 // repoPR is an open pull request of the mirrored library with its head
-// compared against the head of the main branch (from the pooled values of
-// both, within one harness version).
+// compared against the head of the main branch (over the layout seeds
+// both were run under, within one harness version).
 type repoPR struct {
 	repoCommit // the head: SHA, Desc is the title, Against the main head
 	Number     int
@@ -91,14 +94,16 @@ type repoView struct {
 }
 
 // commitStep is the change of one operation between two commits: the
-// ratio of time and of cycles; zero where one of the two has no value.
+// ratio of time and of cycles; zero where the two share no layout seed.
 type commitStep struct{ ns, cycles float64 }
 
 // harnessValues are the pooled values of one commit under one harness
-// version, with the newest job that measured it.
+// version, with the newest job that measured it, and its values per
+// layout seed and boot.
 type harnessValues struct {
 	job    int64
 	values map[leaf]commitValue
+	seeds  map[leaf][]seedValue
 }
 
 // newestValues picks the harness version a commit has the newest values of.
@@ -113,10 +118,11 @@ func newestValues(cur map[string]*harnessValues) *harnessValues {
 }
 
 // compareValues compares a commit's values with another commit's under
-// the newest harness version both have: per engine the geomean over its
-// operations (the async hashing among them) and the counts of operations
-// that moved, and per leaf the step. ok is false when the two share no
-// harness version.
+// the newest harness version both have, pairing them by layout seed
+// within the newest boot both were measured in (over every boot when
+// they share none): per engine the geomean over its operations (the
+// async hashing among them) and the counts of operations that moved, and
+// per leaf the step. ok is false when the two share no harness version.
 func compareValues(cur, prev map[string]*harnessValues) ([]repoEngine, map[leaf]commitStep, bool) {
 	var a, b *harnessValues
 	for harness, h := range cur {
@@ -127,6 +133,7 @@ func compareValues(cur, prev map[string]*harnessValues) ([]repoEngine, map[leaf]
 	if a == nil {
 		return nil, nil, false
 	}
+	pairs := pairCommits(a.seeds, b.seeds)
 	steps := make(map[leaf]commitStep, len(a.values))
 	type acc struct {
 		sum            float64
@@ -134,18 +141,11 @@ func compareValues(cur, prev map[string]*harnessValues) ([]repoEngine, map[leaf]
 		faster, slower int
 	}
 	engines := map[string]*acc{}
-	for l, cv := range a.values {
-		pv, ok := b.values[l]
-		if !ok {
+	for l := range a.values {
+		if _, ok := b.values[l]; !ok {
 			continue
 		}
-		var st commitStep
-		if cv.Ns > 0 && pv.Ns > 0 {
-			st.ns = cv.Ns / pv.Ns
-		}
-		if cv.Cycles > 0 && pv.Cycles > 0 {
-			st.cycles = cv.Cycles / pv.Cycles
-		}
+		st := commitStep{ns: pairs[l].Ratio.Ns, cycles: pairs[l].Ratio.Cycles}
 		steps[l] = st
 		ratio := st.cycles
 		if ratio == 0 || isAsync(l.Engine) {
@@ -193,6 +193,42 @@ func (c *repoCommit) fill(leaves []leaf, own *harnessValues, steps map[leaf]comm
 	}
 }
 
+// chainCommits replaces the values of the measured commits of a page
+// (newest first) with those of their chain (chainFigure): from one
+// measured commit to the next they differ by the step of the page, and
+// their level fits the commits' pooled values, each counting with the
+// number of seeds it was run under.
+func chainCommits(leaves []leaf, commits []repoCommit, owns []*harnessValues, steps []map[leaf]commitStep) {
+	measured := make([]int, 0, len(commits))
+	for i := len(commits) - 1; i >= 0; i-- {
+		if owns[i] != nil && commits[i].Values != nil {
+			measured = append(measured, i)
+		}
+	}
+	own, weight, ratios := make([]float64, len(measured)), make([]float64, len(measured)), make([]float64, len(measured))
+	for k, l := range leaves {
+		for col := range 2 {
+			for n, i := range measured {
+				seeds := make(map[string]bool, 16)
+				for _, v := range owns[i].seeds[l] {
+					seeds[v.Seed] = true
+				}
+				own[n], weight[n] = commits[i].Values[k][col], float64(max(len(seeds), 1))
+				st := steps[i][l]
+				ratios[n] = st.ns
+				if col == 1 {
+					ratios[n] = st.cycles
+				}
+			}
+			for n, x := range chainFigure(own, weight, ratios) {
+				if x > 0 {
+					commits[measured[n]].Values[k][col] = x
+				}
+			}
+		}
+	}
+}
+
 // repoPage is how many commits a page of a library's history holds.
 const repoPage = 200
 
@@ -227,9 +263,16 @@ func (w *webServer) repoView(sub *subject, offset, limit int, steps bool) (*repo
 		}
 	}
 
-	// The measured commits of the main branch.
+	// The measured commits of the main branch; of a library that is
+	// measured at a fixed version only, the commits of that target.
+	target := "%" + targetMaster + "%"
+	for _, t := range v.Targets {
+		if t.Name == targetFixed && v.Branch == "" {
+			target = "%" + targetFixed + "%"
+		}
+	}
 	rows, err = w.db.db.Query(`SELECT head_sha, head_desc, max(id), min(id), count(*), coalesce(max(finished), 0), sum(state = ?), sum(state = ?), max(pr) FROM jobs
-		WHERE subject = ? AND kind = ? AND (targets LIKE '%master%' OR (targets = '' AND branch = ? AND pr = 0)) GROUP BY head_sha`, stateDone, stateFailed, sub.Name, kindCommit, branch)
+		WHERE subject = ? AND kind != ? AND (targets LIKE ? OR (targets = '' AND kind = ? AND branch = ? AND pr = 0)) GROUP BY head_sha`, stateDone, stateFailed, sub.Name, kindNoise, target, kindCommit, branch)
 	if err != nil {
 		return nil, err
 	}
@@ -283,6 +326,14 @@ func (w *webServer) repoView(sub *subject, offset, limit int, steps bool) (*repo
 			}
 		}
 		commits = found
+		// Without a history the commits have no tags: a target names its own.
+		for i := range commits {
+			for _, t := range v.Targets {
+				if t.SHA == commits[i].SHA && t.Name != targetMaster {
+					commits[i].Tags = append(commits[i].Tags, t.Label)
+				}
+			}
+		}
 	}
 	v.Total, v.PageSize = len(commits), repoPage
 
@@ -311,6 +362,27 @@ func (w *webServer) repoView(sub *subject, offset, limit int, steps bool) (*repo
 		h.values[leaf{Engine: cv.Engine, Object: cv.Object, Op: cv.Op}] = cv
 	}
 	rows.Close()
+	// The values per seed are many rows: they are read anew only when the
+	// pooled values, written with them, changed.
+	var seedStamp string
+	_ = w.db.db.QueryRow(`SELECT count(*) || '/' || coalesce(max(job_id), 0) || '/' || coalesce(sum(n), 0) FROM commit_values WHERE subject = ?`, sub.Name).Scan(&seedStamp)
+	seedRows, _ := w.seeds.get(seedStamp+"|"+sub.Name, sub.Name, func() any {
+		rows, err := w.db.seedRows(`subject = ?`, sub.Name)
+		if err != nil {
+			return []seedRow(nil)
+		}
+		return rows
+	}).([]seedRow)
+	for _, r := range seedRows {
+		h := values[r.SHA][r.Harness]
+		if h == nil {
+			continue
+		}
+		if h.seeds == nil {
+			h.seeds = make(map[leaf][]seedValue, len(h.values))
+		}
+		h.seeds[r.Leaf] = append(h.seeds[r.Leaf], r.seedValue)
+	}
 
 	seen := map[leaf]bool{}
 	perCommit := make([]map[leaf]commitStep, len(commits))
@@ -426,6 +498,7 @@ func (w *webServer) repoView(sub *subject, offset, limit int, steps bool) (*repo
 		for i := offset; i < min(len(commits), offset+limit); i++ {
 			commits[i].fill(v.Leaves, owns[i], perCommit[i])
 		}
+		chainCommits(v.Leaves, commits[offset:min(len(commits), offset+limit)], owns[offset:min(len(owns), offset+limit)], perCommit[offset:min(len(perCommit), offset+limit)])
 		for i := range v.PullRequests {
 			v.PullRequests[i].fill(v.Leaves, prOwns[i], prSteps[i])
 		}

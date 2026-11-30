@@ -10,9 +10,15 @@
 // for every item of a set; the library ORs bit fields into the
 // destination, so the region is sized with ssz_size and zeroed before
 // every object, which is what a user of this entry point must do) and
-// HashTreeRoot (ssz::hash_tree_root on one thread; the library splits
-// large vectors over std::async threads when asked for more; it caches
-// nothing). Every leaf checks the results of its last iteration after the
+// HashTreeRoot (ssz::hash_tree_root on one thread; it caches nothing).
+// The library splits large vectors and lists over std::async threads
+// when asked for more than one: that is the engine SszPPAsync, the same
+// call with as many threads as BENCH_PARALLEL_CPUS names cpus (the
+// benchmark cpus a parallel hashing may use, the same for every library).
+// The library starts its threads itself and they inherit the affinity of
+// the thread that calls it, so the measuring thread, which the wrapper
+// pins to one cpu, is allowed on those cpus for the time of that leaf.
+// Without the variable the engine is not offered. Every leaf checks the results of its last iteration after the
 // loop as the kit does: decoded values must encode back to the input,
 // encoded bytes must equal the input, roots must equal the stored root.
 //
@@ -37,6 +43,7 @@
 // a state decode), which the kit's warm-up calls exist to keep out of the
 // figures; main sets malloc to serve everything from a heap it never trims.
 #include <malloc.h>
+#include <sched.h>
 
 #include <algorithm>
 #include <atomic>
@@ -110,6 +117,57 @@ namespace {
 
 constexpr const char* kEngine = "SszPP";
 constexpr const char* kOps[] = {"Unmarshal", "SizeSSZ", "Marshal", "MarshalTo", "HashTreeRoot"};
+// The library hashing on several threads: HashTreeRoot only.
+constexpr const char* kParallelEngine = "SszPPAsync";
+
+// The cpus of BENCH_PARALLEL_CPUS, a list like "2,3" or "2-4"; empty
+// when it is not set.
+std::vector<int> parallelCpus() {
+    std::vector<int> out;
+    const char* env = std::getenv("BENCH_PARALLEL_CPUS");
+    std::string list = env ? env : "";
+    std::size_t at = 0;
+    while (at < list.size()) {
+        std::size_t end = list.find(',', at);
+        if (end == std::string::npos) end = list.size();
+        std::string part = list.substr(at, end - at);
+        at = end + 1;
+        if (part.empty()) continue;
+        std::size_t dash = part.find('-');
+        try {
+            int lo = std::stoi(part.substr(0, dash));
+            int hi = dash == std::string::npos ? lo : std::stoi(part.substr(dash + 1));
+            for (int c = lo; c <= hi; c++) out.push_back(c);
+        } catch (const std::exception&) {
+            return {};
+        }
+    }
+    return out;
+}
+
+const std::vector<int> kParallelCpus = parallelCpus();
+
+// Allows the calling thread on the given cpus while it lives, and puts
+// its affinity back after: threads started meanwhile inherit the cpus.
+class Affinity {
+   public:
+    explicit Affinity(const std::vector<int>& cpus) {
+        if (cpus.empty() || sched_getaffinity(0, sizeof saved_, &saved_) != 0) return;
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        for (int c : cpus) CPU_SET(c, &set);
+        changed_ = sched_setaffinity(0, sizeof set, &set) == 0;
+    }
+    ~Affinity() {
+        if (changed_) sched_setaffinity(0, sizeof saved_, &saved_);
+    }
+    Affinity(const Affinity&) = delete;
+    Affinity& operator=(const Affinity&) = delete;
+
+   private:
+    cpu_set_t saved_;
+    bool changed_ = false;
+};
 
 namespace fs = std::filesystem;
 
@@ -179,6 +237,10 @@ std::vector<Leaf> leaves(const Session& s, const std::string& object) {
         Leaf l{kEngine, object, op};
         if (s.matches(l)) out.push_back(l);
     }
+    if (kParallelCpus.size() > 1) {
+        Leaf l{kParallelEngine, object, "HashTreeRoot"};
+        if (s.matches(l)) out.push_back(l);
+    }
     return out;
 }
 
@@ -209,7 +271,8 @@ std::vector<std::unique_ptr<T>> verify(const Payload& p, RootOf<T> rootOf) {
 // leaf, unless its message holds leaveOutOn, a limitation of the library
 // known for this object: the object is then left out with a note.
 template <class T>
-void bench(Session& s, const std::vector<Leaf>& ls, const Payload& p, RootOf<T> rootOf, const char* leaveOutOn) {
+void bench(Session& s, const std::vector<Leaf>& ls, const Payload& p, RootOf<T> rootOf, RootOf<T> rootOfParallel,
+           const char* leaveOutOn) {
     std::vector<std::unique_ptr<T>> decoded;
     try {
         decoded = verify<T>(p, rootOf);
@@ -289,9 +352,14 @@ void bench(Session& s, const std::vector<Leaf>& ls, const Payload& p, RootOf<T> 
                     return "";
                 });
         } else if (l.op == "HashTreeRoot") {
+            // The parallel engine: the library's threads on the cpus a
+            // parallel hashing may use, for this leaf only.
+            const bool parallel = l.engine == kParallelEngine;
+            const Affinity cpus(parallel ? kParallelCpus : std::vector<int>{});
+            const RootOf<T> root = parallel ? rootOfParallel : rootOf;
             s.run<ssz::chunk_t>(
                 l, count, [&](auto& out) {
-                    for (const auto& v : decoded) out.push_back(rootOf(*v));
+                    for (const auto& v : decoded) out.push_back(root(*v));
                 },
                 [&](auto last) -> std::string {
                     for (std::size_t j = 0; j < last.size(); j++) {
@@ -310,17 +378,18 @@ void bench(Session& s, const std::vector<Leaf>& ls, const Payload& p, RootOf<T> 
 
 template <class T>
 void one(Session& s, const std::string& object, const fs::path& dir, const std::string& file, RootOf<T> rootOf,
-         const char* leaveOutOn = nullptr) {
+         RootOf<T> rootOfParallel, const char* leaveOutOn = nullptr) {
     auto ls = leaves(s, object);
     if (ls.empty()) return;
-    bench<T>(s, ls, loadOne(dir, file), rootOf, leaveOutOn);
+    bench<T>(s, ls, loadOne(dir, file), rootOf, rootOfParallel, leaveOutOn);
 }
 
 template <class T>
-void set(Session& s, const std::string& object, const fs::path& dir, const std::string& name, RootOf<T> rootOf) {
+void set(Session& s, const std::string& object, const fs::path& dir, const std::string& name, RootOf<T> rootOf,
+         RootOf<T> rootOfParallel) {
     auto ls = leaves(s, object);
     if (ls.empty()) return;
-    bench<T>(s, ls, loadSet(dir, name), rootOf, nullptr);
+    bench<T>(s, ls, loadSet(dir, name), rootOf, rootOfParallel, nullptr);
 }
 
 template <class T>
@@ -331,6 +400,17 @@ ssz::chunk_t own(const T& v) {
 template <class T>
 ssz::chunk_t message(const T& v) {
     return ssz::hash_tree_root(v.Message, 1);
+}
+
+// The same on as many threads as a parallel hashing has cpus.
+template <class T>
+ssz::chunk_t ownParallel(const T& v) {
+    return ssz::hash_tree_root(v, kParallelCpus.size());
+}
+
+template <class T>
+ssz::chunk_t messageParallel(const T& v) {
+    return ssz::hash_tree_root(v.Message, kParallelCpus.size());
 }
 
 // The message of the library's refusal of a bitlist at its limit, which
@@ -367,12 +447,14 @@ int main(int argc, char** argv) {
     {
         namespace m = mainnet;
         namespace n = minimal;
-        one<m::FuluBeaconState>(s, "FuluState", dir, "state", own<m::FuluBeaconState>);
-        one<m::ElectraSignedBeaconBlock>(s, "FuluBlock", dir, "block", message<m::ElectraSignedBeaconBlock>);
-        set<m::ElectraSignedBeaconBlock>(s, "FuluBlocks", dir, "blocks", message<m::ElectraSignedBeaconBlock>);
-        one<n::FuluBeaconState>(s, "FuluMinState", min, "state", own<n::FuluBeaconState>);
+        one<m::FuluBeaconState>(s, "FuluState", dir, "state", own<m::FuluBeaconState>, ownParallel<m::FuluBeaconState>);
+        one<m::ElectraSignedBeaconBlock>(s, "FuluBlock", dir, "block", message<m::ElectraSignedBeaconBlock>,
+                                         messageParallel<m::ElectraSignedBeaconBlock>);
+        set<m::ElectraSignedBeaconBlock>(s, "FuluBlocks", dir, "blocks", message<m::ElectraSignedBeaconBlock>,
+                                         messageParallel<m::ElectraSignedBeaconBlock>);
+        one<n::FuluBeaconState>(s, "FuluMinState", min, "state", own<n::FuluBeaconState>, ownParallel<n::FuluBeaconState>);
         one<n::ElectraSignedBeaconBlock>(s, "FuluMinBlock", min, "block", message<n::ElectraSignedBeaconBlock>,
-                                         kBitlistAtLimit);
+                                         messageParallel<n::ElectraSignedBeaconBlock>, kBitlistAtLimit);
     }
     s.finish();
     return 0;

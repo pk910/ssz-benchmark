@@ -43,30 +43,39 @@ func (s *store) harnessVersions(subject string) ([]string, map[string]int, error
 	return order, counts, rows.Err()
 }
 
-// compareHarness compares the pooled cycles (time without counters) of
-// the commits measured under both versions: per engine the median and the
-// largest difference in percent over their operations.
+// compareHarness compares the cycles (time without counters) of the
+// commits measured under both versions, over the layout seeds a commit
+// was run under with both: per engine the median and the largest
+// difference in percent over their operations.
 func (s *store) compareHarness(subject, from, to string) (string, error) {
-	rows, err := s.db.Query(`SELECT a.engine, a.cycles, b.cycles, a.ns, b.ns FROM commit_values a JOIN commit_values b
-		ON a.subject = b.subject AND a.sha = b.sha AND a.engine = b.engine AND a.object = b.object AND a.op = b.op
-		WHERE a.subject = ? AND a.harness = ? AND b.harness = ?`, subject, from, to)
+	rows, err := s.seedRows(`subject = ? AND harness IN (?, ?)`, subject, from, to)
 	if err != nil {
 		return "", err
 	}
-	defer rows.Close()
+	type sides struct{ from, to map[leaf][]seedValue }
+	commits := make(map[string]*sides, 64)
+	for _, r := range rows {
+		c := commits[r.SHA]
+		if c == nil {
+			c = &sides{from: make(map[leaf][]seedValue, 256), to: make(map[leaf][]seedValue, 256)}
+			commits[r.SHA] = c
+		}
+		if r.Harness == from {
+			c.from[r.Leaf] = append(c.from[r.Leaf], r.seedValue)
+		} else {
+			c.to[r.Leaf] = append(c.to[r.Leaf], r.seedValue)
+		}
+	}
 	per := map[string][]float64{}
-	for rows.Next() {
-		var engine string
-		var ca, cb, na, nb float64
-		if err := rows.Scan(&engine, &ca, &cb, &na, &nb); err != nil {
-			return "", err
-		}
-		a, b := ca, cb
-		if a <= 0 || b <= 0 || isAsync(engine) {
-			a, b = na, nb
-		}
-		if a > 0 && b > 0 {
-			per[engine] = append(per[engine], (b/a-1)*100)
+	for _, c := range commits {
+		for l, p := range pairCommits(c.to, c.from) {
+			ratio := p.Ratio.Cycles
+			if ratio <= 0 || isAsync(l.Engine) {
+				ratio = p.Ratio.Ns
+			}
+			if ratio > 0 {
+				per[l.Engine] = append(per[l.Engine], (ratio-1)*100)
+			}
 		}
 	}
 	if len(per) == 0 {
@@ -117,8 +126,10 @@ func (s *store) renameHarness(subject, from, to string) (int64, error) {
 		return 0, err
 	}
 	n, _ := res.RowsAffected()
-	if _, err := s.db.Exec(`DELETE FROM commit_values WHERE subject = ? AND harness = ?`, subject, from); err != nil {
-		return n, err
+	for _, table := range []string{"commit_values", "commit_seed_values"} {
+		if _, err := s.db.Exec(`DELETE FROM `+table+` WHERE subject = ? AND harness = ?`, subject, from); err != nil {
+			return n, err
+		}
 	}
 	for c := range seen {
 		if err := s.updateCommitValue(subject, c.sha, to, c.runner); err != nil {

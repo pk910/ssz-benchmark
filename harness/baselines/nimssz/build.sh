@@ -19,14 +19,16 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 COMMIT="$1"
 OUT="$2"
 # The revisions of the dependencies (nim-ssz-serialization's nimble file
-# names them unpinned; these build with the library's master).
-STEW_REV=0e601977e5ac8766dbf39fa53b94f908b9cb4753
+# names them by a lowest version; these are the releases that satisfy
+# the library's master: serialization 0.5.5, stew 0.6.5,
+# json_serialization 0.5.0, faststreams 0.6.0).
+STEW_REV=29c11c7264289cc4c423f0e0662effbc5fdc6f61
 STINT_REV=3a6ab344351840dc713f8a4be26a9827f5fd5c3c
 INTOPS_REV=6fcecf8662881bd74d5292f6b8aec676338252e5
 NIMCRYPTO_REV=48f4079cf84640e85970298ca7fdf963c6966283
 RESULTS_REV=a3f6185d4c2bae01967da5b04ad9e98e057ddaed
-SERIALIZATION_REV=04c08d3095df8da4b3e91d912d75dae3facd21ef
-JSON_SERIALIZATION_REV=326b48feb222a7198f42ee4a86fe7070249e0cdf
+SERIALIZATION_REV=937a65c19fc49a5f79e2ecd89094d367b6ca0e1b
+JSON_SERIALIZATION_REV=5bd1d25bf33ad63093dfd949435bc92d6d722a75
 FASTSTREAMS_REV=5bdef9939b483435a61aa91a6422c1a9852127b4
 BLSCURVE_REV=87504d0e58cb1203243c661275a5d5ac06cc6fc5
 TASKPOOLS_REV=906059014ae082a7ef5b23cb7ceb95aa9b85fa0a

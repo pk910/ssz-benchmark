@@ -1641,6 +1641,32 @@ func (r *runner) cpuSteal() int {
 	return 0
 }
 
+// parallelCPUs are the cpus the parallel hashing of an adapter of another
+// language may run on: every benchmark cpu, as a comma separated list,
+// the measuring thread's among them. They are the cpus the Go engines
+// hash on in parallel (one P and one worker per benchmark cpu), so that
+// no library hashes on more cores than another.
+func (r *runner) parallelCPUs() string {
+	var cpus []string
+	for _, part := range strings.Split(r.cfg.cpus, ",") {
+		lo, hi, isRange := strings.Cut(strings.TrimSpace(part), "-")
+		a, err := strconv.Atoi(lo)
+		if err != nil {
+			continue
+		}
+		b := a
+		if isRange {
+			if b, err = strconv.Atoi(hi); err != nil || b < a {
+				continue
+			}
+		}
+		for c := a; c <= b; c++ {
+			cpus = append(cpus, strconv.Itoa(c))
+		}
+	}
+	return strings.Join(cpus, ",")
+}
+
 func (r *runner) mutatorCPU() string {
 	first := r.cfg.cpus
 	if i := strings.IndexAny(first, "-,"); i > 0 {
@@ -1677,7 +1703,7 @@ func (r *runner) runBinary(ctx context.Context, s *side, pkg, seed, pattern, ben
 	cmd.Dir = s.hdir
 	// GOGC=off: the harness collects between iterations with the timer
 	// stopped; the memory limit is a safety net for one-off giant iterations.
-	cmd.Env = append(cmd.Env, "GOMAXPROCS="+procs, "GOGC=off", "GOMEMLIMIT="+r.cfg.memLimit, "REAL_DATA="+r.cfg.payloadDir, "BENCH_MUTATOR_CPU="+r.mutatorCPU())
+	cmd.Env = append(cmd.Env, "GOMAXPROCS="+procs, "GOGC=off", "GOMEMLIMIT="+r.cfg.memLimit, "REAL_DATA="+r.cfg.payloadDir, "BENCH_MUTATOR_CPU="+r.mutatorCPU(), "BENCH_PARALLEL_CPUS="+r.parallelCPUs())
 	if r.cfg.godebug != "" {
 		cmd.Env = append(cmd.Env, "GODEBUG="+r.cfg.godebug)
 	}

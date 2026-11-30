@@ -29,6 +29,10 @@ access, in the adapter's directory. Its environment:
 | `BENCH_JOBS` | parallelism for the build |
 | `REAL_DATA` | the payload directory when set (the converter reads the spec files from it; default `/srv/benchd/res/real`) |
 
+A run has, besides the wrapper's variables, `BENCH_PARALLEL_CPUS`: the
+cpus a parallel hashing may use (a list like `2,3,4`: the benchmark
+cpus, the same for every library and the ones the Go engines hash on).
+
 The launcher `out/<fork>` (and `out/<fork>-<seed>`) is an executable or a
 script that runs the adapter for that fork with the arguments appended by
 the wrapper. A version of the library that cannot build a fork's types (no
@@ -86,12 +90,19 @@ Objects of the `fulu` launcher: `FuluState`, `FuluBlock`, `FuluBlocks`
 `GloasEnvelope`, `GloasMinState`, `GloasMinBlock`. Roots: a state's own,
 a signed block's `Message`, an envelope's `Message`.
 
-Operations: `Unmarshal` (bytes to a fresh object), `SizeSSZ`, `Marshal`
+Operations: `Unmarshal` (bytes to a fresh object), `UnmarshalReader`
+(through the library's own stream reader over the bytes, when it has
+one: nim-ssz-serialization's SszReader), `SizeSSZ`, `Marshal`
 (to a new buffer), `MarshalTo` (into a buffer kept across iterations, when
 the library has such a call), `MarshalWriter` (through the library's own
 stream writer into a sink kept across iterations, when it has one: Teku's
-SszOutputStreamWriter), `HashTreeRoot`. An operation the library has no
-call for is left out, not imitated with a call of the adapter's own. HashTreeRoot is bare
+SszOutputStreamWriter, nim-ssz-serialization's SszWriter), `HashTreeRoot`,
+`GetTree` (a decoded value built into its merkle tree, with the root of
+that tree, when the library has a call from a value to its tree:
+@chainsafe/ssz's toViewDU; a library whose decoded object is the tree
+has no such operation, its HashTreeRoot is that work). An operation the
+library has no call for is left out, not imitated with a call of the
+adapter's own. HashTreeRoot is bare
 hashing in every library: nothing cached from an earlier hash may be
 reused. A tree-backed library whose nodes cache their roots prepares a
 fresh object for every iteration (a new decode) inside `pause` /
@@ -101,7 +112,14 @@ representation, when there is one, needs no such preparation.
 
 Engine names are fixed per library (one more per representation):
 `EthereumSSZ`, `Grandine`, `Teku`, `LodestarValue`, `LodestarTree`,
-`Nimbus`, `SszPP`. An object the library cannot express is left out of
+`Nimbus`, `SszPP`. A library that can hash on several threads has one
+more, its name with `Async` (`SszPPAsync`), with `HashTreeRoot` alone:
+the same call with as many threads as `BENCH_PARALLEL_CPUS` names cpus,
+on those cpus and no others. The wrapper pins the measuring thread to
+one cpu, and the threads a library starts inherit the affinity of the
+thread that calls it: the adapter allows the measuring thread on the
+parallel cpus for the time of that leaf and puts its affinity back
+after. Without the variable the engine is not offered. An object the library cannot express is left out of
 the launcher's leaves (no message).
 
 ## Types

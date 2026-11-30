@@ -57,7 +57,7 @@
   const objName = o => `${o}${objInfo(o)}`;
   // How an engine is named on the pages. The engines of dynamic-ssz carry
   // the library's name like the others do.
-  const ENGINE_LABELS = { Codegen: 'dynamic-ssz codegen', Reflection: 'dynamic-ssz reflection', EthereumSSZ: 'lighthouse ssz', Grandine: 'grandine ssz', Teku: 'teku ssz', LodestarValue: 'lodestar ssz value', LodestarTree: 'lodestar ssz tree', Nimbus: 'nim-ssz', SszPP: 'sszpp' };
+  const ENGINE_LABELS = { Codegen: 'dynamic-ssz codegen', Reflection: 'dynamic-ssz reflection', FastSSZ: 'fastssz', FastSSZv1: 'fastssz v1', FastSSZv2: 'fastssz v2', PrysmSSZ: 'prysm ssz', KaralabeSSZ: 'karalabe ssz', EthereumSSZ: 'lighthouse ssz', Grandine: 'grandine ssz', Teku: 'teku ssz', LodestarValue: 'lodestar ssz value', LodestarTree: 'lodestar ssz tree', Nimbus: 'nim-ssz', SszPP: 'sszpp' };
   // The language of an engine and of a library, shown as a mark before the
   // name on the pages (the marks are the simple-icons ones under
   // ui/vendor/icons, drawn in the text colour through a CSS mask).
@@ -77,7 +77,7 @@
   // engHTML is the name with the language mark, for the pages' HTML (the
   // charts, tabs and titles take the plain name).
   const engHTML = e => langMark(ENGINE_LANG[baseEngine(e)]) + esc(engName(e));
-  const ENGINES = ['Codegen', 'Reflection', 'CodegenAsync', 'ReflectionAsync', 'FastSSZ', 'FastSSZv1', 'FastSSZv2', 'PrysmSSZ', 'KaralabeSSZ', 'KaralabeSSZAsync', 'EthereumSSZ', 'Grandine', 'Teku', 'LodestarValue', 'LodestarTree', 'Nimbus', 'SszPP'];
+  const ENGINES = ['Codegen', 'Reflection', 'CodegenAsync', 'ReflectionAsync', 'FastSSZ', 'FastSSZv1', 'FastSSZv2', 'PrysmSSZ', 'KaralabeSSZ', 'KaralabeSSZAsync', 'EthereumSSZ', 'Grandine', 'Teku', 'LodestarValue', 'LodestarTree', 'Nimbus', 'SszPP', 'SszPPAsync'];
   const COLORS = ['#2f5fd1', '#d97706', '#7c3aed', '#0f9d8a', '#6b7280', '#db2777'];
   const METRICS = {
     ns: { key: 'Ns', label: 'Time', unit: 'per op', fmt: fmtNs },
@@ -429,9 +429,9 @@
       }).join('') + '</tbody></table>';
   }
 
-  // The overview has two tabs: the state of the machine with the newest
-  // jobs, and every job.
-  const overviewTabs = active => `<h1>Overview</h1><div class="toolbar"><div class="tabs">${[['#/', 'Overview'], ['#/jobs', 'All jobs']].map(([href, label]) => `<a href="${href}" class="${label === active ? 'active' : ''}">${label}</a>`).join('')}</div></div>`;
+  // The activity pages: the state of the machine with the newest jobs,
+  // every job, and how exactly the machine repeats a measurement.
+  const overviewTabs = active => `<h1>Activity</h1><div class="toolbar"><div class="tabs">${[['#/activity', 'Status'], ['#/jobs', 'All jobs'], ['#/noise', 'Noise floor']].map(([href, label]) => `<a href="${href}" class="${label === active ? 'active' : ''}">${label}</a>`).join('')}</div></div>`;
 
   async function viewDash() {
     const d = await get('/api/dashboard');
@@ -452,7 +452,7 @@
     const noise = d.Noise.Jobs
       ? `<div class="big">${d.Noise.MedianAbs.toFixed(2)}% <span class="muted">median</span> · ${d.Noise.P95Abs.toFixed(2)}% <span class="muted">p95</span></div><div class="sub">|Δ time| of identical binaries over ${d.Noise.Jobs} self-comparison jobs · <a href="#/noise">per operation</a></div>`
       : '<div class="big">not measured yet</div><div class="sub">master vs master runs every 6 hours and in the idle rotation</div>';
-    app.innerHTML = `${overviewTabs('Overview')}
+    app.innerHTML = `${overviewTabs('Status')}
       <div class="cards">
         ${runners}
         <div class="card"><h3>Queue</h3><div class="big">${s.Queued}</div><div class="sub">jobs waiting · ${s.Active} running</div></div>
@@ -517,7 +517,7 @@
 
   async function viewRepos() {
     const repos = await get('/api/repos');
-    app.innerHTML = `<h1>Repositories</h1><p class="note">Every measured library in a box of its own: its targets, the newest commits of its main branch, each compared with the one before it over everything measured of both, and its open pull requests.</p>` +
+    app.innerHTML = `<h1>Repositories</h1><p class="note">Every measured library in a box of its own: its targets, the newest commits of its main branch, each compared with the one before it over the layout seeds both were run under, and its open pull requests.</p>` +
       repos.map(v => `<section class="repobox"><h2>${langMark(SUBJECT_LANG[v.Name])}<a href="#/repo/${encodeURIComponent(v.Name)}">${esc(v.Name)}</a> <span class="muted small">${repoLink(v.Name)}</span></h2>
         <div class="toolbar">${repoTargets(v)}<span class="muted">${repoFacts(v)}</span></div>${repoCommits(v, v.Commits)}
         <p class="note"><a href="#/repo/${encodeURIComponent(v.Name)}">${v.Total > v.Commits.length ? 'all commits' : 'repository page'}${v.PullRequests && v.PullRequests.length ? ' and pull requests' : ''} →</a></p></section>`).join('');
@@ -587,7 +587,7 @@
         <table class="facts"><thead><tr><th>payload type</th><th class="num">before</th><th class="num">now</th><th class="num">change</th></tr></thead><tbody>
         ${xs.map(x => `<tr><td>${esc(x.obj)}</td><td class="num">${x.val ? fmt(x)(x.val / x.r) : '-'}</td><td class="num">${x.val ? fmt(x)(x.val) : '-'}${x.ns && !isAsync(e + (op.endsWith('(async)') ? 'Async' : '')) ? ' <span class="muted">time</span>' : ''}</td><td class="num">${stepPct((x.r - 1) * 100)}</td></tr>`).join('')}
         <tr><td><b>geomean</b></td><td></td><td></td><td class="num"><b>${stepPct(geomean(xs))}</b></td></tr></tbody></table>
-        <div class="muted small">cycles per call; time for the async hashing and where no cycles were counted</div>`;
+        <div class="muted small">cycles per call; time for the async hashing and where no cycles were counted. Change: the median over the layout seeds both commits were run under; before is now scaled by it.</div>`;
     }
     const names = Object.keys(ops).sort((a, b) => opRank(a) - opRank(b));
     const all = names.flatMap(n => ops[n]);
@@ -628,7 +628,8 @@
         return `<tr class="${c.State ? '' : 'unmeasured'}"><td class="nowrap">${commitLink(c.SHA, v.Name)}${tagBadges(c)}</td><td class="muted nowrap">${commitAge(c.Committed)}</td><td>${commitDesc(v, c)}</td><td>${change(c, i, 'c')}</td><td class="num">${c.Runs || ''}</td><td class="muted nowrap">${measured(c)}</td></tr>`;
       }).join('')}</tbody></table>`;
     // The open pull requests, each head against the head of the main
-    // branch: the pooled values of both, within one harness version.
+    // branch: over the layout seeds both were run under, within one
+    // harness version.
     const headOf = `the head of ${esc(v.Branch || 'the main branch')}`;
     const prs = v.PullRequests || [];
     const prRows = () => `<table class="commits"><thead><tr><th>Pull request</th><th>Branch</th><th>Head</th><th>Title</th><th>${changeHead(headOf)}</th><th class="num">Runs</th><th>Measured</th></tr></thead><tbody>${prs.map((c, i) =>
@@ -638,7 +639,7 @@
     app.innerHTML = `<h1>${repoTitle(v)} <a class="agent" href="/repo/${encodeURIComponent(name)}.md${page > 1 ? '?page=' + page : ''}" title="this page as text, for an agent">text</a></h1>
       <div class="toolbar">${repoTargets(v)}<span class="muted">${v.Total} commit${v.Total === 1 ? '' : 's'} of ${esc(v.Branch || 'the main branch')}, ${v.Measured} measured</span></div>
       ${charted ? `<div class="toolbar">${tabs('repoEngine', engines.map(e => [e, engName(e)]), engine)}${tabs('repoMetric', [['ns', 'Time'], ['cycles', 'Cycles']], useNs ? 'ns' : 'cycles')}${tabs('repoAgg', [['geomean', 'Mean over payload types'], ['sum', 'Sum']], agg)}</div>
-      <p class="note">One line per operation: its ${useNs ? 'time' : 'cycles'} per call at every measured commit, ${agg === 'sum' ? 'summed over the payload types (the largest type dominates)' : 'as the geometric mean over the payload types (every type counts alike)'}. Operations of one kind (unmarshalling, marshalling, hashing) share a chart and its scale.</p>
+      <p class="note">One line per operation: its ${useNs ? 'time' : 'cycles'} per call at every measured commit, ${agg === 'sum' ? 'summed over the payload types (the largest type dominates)' : 'as the geometric mean over the payload types (every type counts alike)'}. Operations of one kind (unmarshalling, marshalling, hashing) share a chart and its scale. From one commit to the next a line moves by the change over the layout seeds both were run under, as in the change column.</p>
       <div id="repoCharts"></div>` : ''}
       ${engines.length ? `<div class="toolbar"><span class="muted">detail</span>${tabs('repoPrecision', [['engines', 'Engines'], ['ops', 'Operations']], precision)}<span class="muted">show</span><span id="repoHidden">${engines.map(e => `<a class="chip toggle ${hidden.has(e) ? 'off' : 'commit'}" data-e="${e}" title="click to ${hidden.has(e) ? 'show' : 'hide'}">${esc(engName(e))}</a>`).join(' ')}</span></div>` : ''}
       ${prSection}
@@ -1136,6 +1137,7 @@
       <div class="cards">
         <div class="card"><h3>Commit</h3><div class="mono">${esc((d.Desc || '').replace(/^[0-9a-f]{7,12} /, ''))}</div><div class="sub">everything measured of this commit: ${d.Jobs.length} job${d.Jobs.length === 1 ? '' : 's'}, harness ${esc(d.Harness)}</div></div>
         <div class="card"><h3>Compared against</h3><select id="commitBase">${options.join('')}</select>
+          <form class="baseref" id="baseRef"><input type="text" name="ref" placeholder="or any measured commit, branch or tag"><button class="btn" type="submit">compare</button></form>
           <div class="sub">${d.Base ? (d.NoBase ? '<span class="worse">this base has no runs with this harness version: the values stand alone</span>' : `${commitLink(d.Base, d.Subject)} · ${d.BaseRuns} job${d.BaseRuns === 1 ? '' : 's'} measured it. Runs of both commits are paired by layout seed; a seed only one of them was run under does not count, and only runs of the newest boot both were measured in count.${d.MixedBoots ? ' <span class="worse">The two share no boot of the machine: the comparison spans a reboot and may show its shift as a change.</span>' : ''}`) : 'no base chosen'}</div></div>
       </div>
       <div class="toolbar">${metricTabs(true)}<div class="tabs" id="modeTabs"${oneSided ? ' style="display:none"' : ''}><button data-mode="rel" class="${chartMode === 'rel' ? 'active' : ''}">change in %</button><button data-mode="abs" class="${chartMode === 'abs' ? 'active' : ''}">measured values</button></div>${mode === 'abs' ? `<label class="check"><input type="checkbox" id="chartLibs" ${chartLibs ? 'checked' : ''}> with the other libraries</label>` : ''}</div>
@@ -1149,6 +1151,7 @@
     const libs = document.getElementById('chartLibs');
     if (libs) libs.onchange = () => { chartLibs = libs.checked; localStorage.setItem('chartLibs', chartLibs ? '1' : '0'); again(); };
     document.getElementById('commitBase').onchange = ev => { location.hash = commitHref(subject, sha, ev.target.value); };
+    document.getElementById('baseRef').onsubmit = ev => { ev.preventDefault(); const ref = ev.target.ref.value.trim(); if (ref) location.hash = commitHref(subject, sha, ref); };
   }
 
   async function viewLeaf(id, engine, object, op) {
@@ -1222,53 +1225,205 @@
   let opsMode = localStorage.getItem('opsMode') === 'release' ? 'release' : 'master';
   const shortRef = sha => /^[0-9a-f]{40}$/.test(sha) ? sha.slice(0, 12) : sha;
 
-  async function viewOps() {
+  /* ---------- overview: the libraries side by side ---------- */
+  // What the overview shows: every library on one payload, an operation
+  // family per card, as ranked bars. The table of every number is a
+  // section below.
+  const OV_FAMILIES = [
+    { key: 'decode', title: 'Decode', hint: 'SSZ bytes to an object', ops: [['Unmarshal', 'from bytes'], ['UnmarshalReader', 'from a stream'], ['UnmarshalReaderUnknown', 'stream of unknown size']] },
+    { key: 'encode', title: 'Encode', hint: 'an object to SSZ bytes', ops: [['Marshal', 'new buffer'], ['MarshalTo', 'into a buffer'], ['MarshalWriter', 'to a stream'], ['SizeSSZ', 'size only']] },
+    { key: 'hash', title: 'Hash tree root', hint: 'merkleization', ops: [['HashTreeRoot', 'root'], ['GetTree', 'build the tree']] },
+  ];
+  const OV_PAYLOADS = [['State', 'Beacon state'], ['Block', 'Block at its limits'], ['Blocks', '32 mainnet blocks'], ['Envelope', 'Payload envelope'], ['MinState', 'State, minimal preset'], ['MinBlock', 'Block, minimal preset']];
+  const OV_METRICS = [['ns', 'Time'], ['cycles', 'Cycles'], ['instrs', 'Instructions'], ['bytes', 'Memory'], ['allocs', 'Allocations']];
+  const OV_LANGS = ['go', 'rust', 'nim', 'cplusplus', 'java', 'typescript'];
+  const stored = (k, def) => localStorage.getItem(k) || def;
+  let ovFork = stored('ovFork', 'Fulu'), ovPayload = stored('ovPayload', 'Block'), ovMetric = stored('ovMetric', 'ns');
+  let ovVariant = {};
+  try { ovVariant = JSON.parse(stored('ovVariant', '{}')); } catch (e) { ovVariant = {}; }
+  const engLang = e => ENGINE_LANG[baseEngine(e)] || 'go';
+  // One library can be highlighted: by the page's selector, or by
+  // ?highlight=<library> in the address (which a link can carry).
+  let ovHighlight = stored('ovHighlight', '');
+  // ovScale is the value a full bar stands for: when a few entries are far
+  // slower than the rest, the scale ends at three times the upper-middle
+  // value and the bars beyond it are drawn full with a break.
+  function ovScale(values) {
+    if (!values.length) return 0;
+    const s = values.slice().sort((a, b) => a - b), largest = s[s.length - 1], limit = 3 * s[Math.floor((s.length - 1) * 0.7)];
+    return largest > limit * 1.3 ? limit : largest;
+  }
+  const ratioText = r => r >= 100 ? r.toFixed(0) + '×' : r >= 10 ? r.toFixed(1) + '×' : r.toFixed(2) + '×';
+
+  async function viewOverview(params) {
+    if (params && params.has('highlight')) ovHighlight = params.get('highlight');
     const d = await get('/api/ops?mode=' + opsMode);
-    const rows = d.Rows || [], m = curMetric(false);
-    // One column per engine or library; its async hashing has a row of
-    // its own below the operation it runs.
+    const rows = d.Rows || [];
+    const byLeaf = {};
+    rows.forEach(r => { byLeaf[r.Object + '/' + r.Op] = r; });
+    const subjects = {};
+    (d.Subjects || []).forEach(s => { subjects[s.Name] = s; });
     const all = sortEngines([...new Set((d.Engines || []).map(baseEngine))]);
-    const engines = all.filter(e => !opsHidden.has(e));
+    const shown = e => !opsHidden.has(baseEngine(e));
+    // The library an engine belongs to, and whether it is the highlighted one.
+    const libOf = {};
+    rows.forEach(r => Object.entries(r.Cells).forEach(([e, c]) => { libOf[baseEngine(e)] = c.Subject; }));
+    if (!subjects[ovHighlight]) ovHighlight = '';
+    const marked = e => ovHighlight !== '' && libOf[baseEngine(e)] === ovHighlight;
+    // The payloads measured: a fork and a kind.
+    const objects = new Set(rows.map(r => r.Object));
+    const forks = ['Fulu', 'Gloas'].filter(f => [...objects].some(o => o.startsWith(f)));
+    if (!forks.includes(ovFork)) ovFork = forks[0] || 'Fulu';
+    const payloads = OV_PAYLOADS.filter(([k]) => objects.has(ovFork + k));
+    if (!payloads.some(([k]) => k === ovPayload)) ovPayload = (payloads[0] || ['Block'])[0];
+    const object = ovFork + ovPayload;
+    const m = METRICS[ovMetric] || METRICS.ns;
+
+    // One card: the libraries on one operation, fastest first.
+    const entriesOf = (obj, op, key) => {
+      const r = byLeaf[obj + '/' + op];
+      if (!r) return [];
+      // The counters of a parallel hashing cover the measured thread
+      // alone unless all its threads were counted: without that it has
+      // no cycles or instructions to rank.
+      const counted = (e, c) => !isAsync(e) || (key !== 'Cycles' && key !== 'Instrs') || c.Threads > 0;
+      return Object.entries(r.Cells).filter(([e, c]) => shown(e) && counted(e, c) && (c[key] > 0 || ((key === 'Bytes' || key === 'Allocs') && c.N > 0)))
+        .map(([e, c]) => ({ e, c, v: c[key] })).sort((a, b) => a.v - b.v || rank(ENGINES, a.e) - rank(ENGINES, b.e));
+    };
+    const cards = OV_FAMILIES.map(f => {
+      const ops = f.ops.filter(([op]) => byLeaf[object + '/' + op]);
+      if (!ops.length) return '';
+      const op = ops.some(([o]) => o === ovVariant[f.key]) ? ovVariant[f.key] : ops[0][0];
+      const es = entriesOf(object, op, m.key);
+      const scale = ovScale(es.map(x => x.v)), best = es.length ? es[0].v : 0;
+      const places = es.map((x, i) => marked(x.e) ? `${esc(engName(x.e))}${isAsync(x.e) ? ' parallel' : ''} <b>#${i + 1}</b>` : '').filter(Boolean);
+      const standing = places.length ? `${places.join(', ')} of ${es.length}` : `${es.length} entr${es.length === 1 ? 'y' : 'ies'}, fastest first`;
+      return `<section class="ovcard"><header><div><h2>${f.title} <span class="muted">${f.hint}</span></h2><div class="sub">${standing}</div></div>
+        ${ops.length > 1 ? `<div class="tabs" data-fam="${f.key}">${ops.map(([o, label]) => `<button data-op="${o}" class="${o === op ? 'active' : ''}">${label}</button>`).join('')}</div>` : ''}</header>
+        <div class="bars${ovHighlight ? ' marked' : ''}">${es.map((x, i) => {
+          const rel = x.c.Rel && x.c.Rel[m.key] !== undefined ? x.c.Rel[m.key] : null;
+          const w = scale > 0 ? Math.min(100, Math.max(0.8, x.v / scale * 100)) : 0;
+          return `<a class="brow${marked(x.e) ? ' hl' : ''}${isAsync(x.e) ? ' par' : ''}" href="#/op/${object}/${op}" data-e="${x.e}" data-op="${op}">
+            <span class="bn">${langMark(engLang(x.e))}<span>${esc(engName(x.e))}</span>${isAsync(x.e) ? `<em>parallel${m.key === 'Cycles' || m.key === 'Instrs' ? ', all threads' : ''}</em>` : ''}</span>
+            <span class="bt"><span class="bf${x.v > scale ? ' cut' : ''}" style="width:${w.toFixed(2)}%"></span></span>
+            <span class="bv">${m.fmt(x.v)}</span>
+            <span class="bx">${i === 0 ? '<b>best</b>' : best > 0 ? ratioText(x.v / best) : ''}</span>
+            <span class="br">${rel !== null && Math.abs(rel) >= 1 ? `<span class="${rel < 0 ? 'better' : 'worse'}">${rel < 0 ? '▼' : '▲'} ${Math.abs(rel).toFixed(1)}%</span>` : ''}</span></a>`;
+        }).join('') || '<p class="muted">no library measured this</p>'}</div></section>`;
+    }).join('');
+
+    // The standings: per family the geometric mean, over the fork's
+    // payloads, of a library's time against the best library there.
+    const scorePayloads = ['State', 'Block', 'Blocks', 'Envelope'].filter(k => objects.has(ovFork + k));
+    const score = {};
+    OV_FAMILIES.forEach(f => scorePayloads.forEach(k => {
+      const es = entriesOf(ovFork + k, f.ops[0][0], 'Ns').filter(x => !isAsync(x.e));
+      if (!es.length) return;
+      es.forEach(x => { const s = (score[x.e] = score[x.e] || {}); (s[f.key] = s[f.key] || []).push(x.v / es[0].v); });
+    }));
+    const geo = xs => Math.exp(xs.reduce((t, x) => t + Math.log(x), 0) / xs.length);
+    const standings = Object.entries(score).map(([e, s]) => {
+      const fam = OV_FAMILIES.map(f => s[f.key] ? { r: geo(s[f.key]), n: s[f.key].length } : null);
+      return { e, fam, overall: fam.every(Boolean) ? geo(fam.map(x => x.r)) : null };
+    }).sort((a, b) => (a.overall || 1e9) - (b.overall || 1e9) || rank(ENGINES, a.e) - rank(ENGINES, b.e));
+    const bestOf = i => Math.min(...standings.map(x => x.fam[i] ? x.fam[i].r : Infinity));
+    const scoreCell = (x, i) => {
+      if (!x) return '<td class="num muted">-</td>';
+      const top = x.r <= bestOf(i) * 1.0001;
+      return `<td class="num"><span class="sc${top ? ' top' : x.r >= 3 ? ' far' : ''}" title="geometric mean over ${x.n} of ${scorePayloads.length} payload${scorePayloads.length === 1 ? '' : 's'}">${ratioText(x.r)}</span>${x.n < scorePayloads.length ? `<span class="muted small" title="measured on ${x.n} of ${scorePayloads.length} payloads"> ${x.n}/${scorePayloads.length}</span>` : ''}</td>`;
+    };
+    const board = `<section class="ovcard"><header><div><h2>Standings <span class="muted">${ovFork}, time against the best library</span></h2>
+        <div class="sub">1.00× is the fastest on every payload; the mean is geometric over ${scorePayloads.length} payload${scorePayloads.length === 1 ? '' : 's'}</div></div></header>
+      <table class="facts" data-board><thead><tr><th></th><th>Library</th>${OV_FAMILIES.map(f => `<th class="num">${f.title}</th>`).join('')}<th class="num">Overall</th></tr></thead><tbody>
+      ${standings.map((x, i) => `<tr class="${marked(x.e) ? 'hl' : ''}"><td class="num muted">${x.overall ? i + 1 : ''}</td><td>${engHTML(x.e)}</td>${x.fam.map(scoreCell).join('')}<td class="num">${x.overall ? `<b>${ratioText(x.overall)}</b>` : '<span class="muted" title="not measured on every kind of operation">-</span>'}</td></tr>`).join('')}
+      </tbody></table></section>`;
+
+    // Which libraries are shown: by language, and one by one.
+    const langs = OV_LANGS.filter(l => all.some(e => engLang(e) === l));
+    const filter = `<div class="ovfilter"><span class="muted">Libraries</span>
+      <a href="#" data-set="all" class="chip toggle">all</a><a href="#" data-set="go" class="chip toggle">Go only</a><a href="#" data-set="native" class="chip toggle" title="without the JVM and JavaScript libraries">compiled only</a>
+      ${langs.map(l => `<span class="lg">${langMark(l)}${all.filter(e => engLang(e) === l).map(e => `<a href="#" data-e="${e}" class="chip toggle${opsHidden.has(e) ? ' off' : ''}">${esc(engName(e))}</a>`).join('')}</span>`).join('')}</div>`;
+
+    // The table of every number, as before the cards.
+    const tm = curMetric(false), engines = all.filter(e => !opsHidden.has(e));
     const cell = (r, e) => {
       const c = r.Cells[e];
       // An engine with the operation but not its async hashing: the
       // library, or this version of it, has no background hashing.
       if (!c && isAsync(e) && r.Cells[baseEngine(e)]) return '<td class="grp muted" title="no async hashing in this library at the commit shown: its job leaves the operation out">none</td>';
       if (!c) return '<td class="grp muted">-</td>';
-      const em = metricFor(m, e, c), v = c[em.key];
+      const em = metricFor(tm, e, c), v = c[em.key];
       if (!(v > 0) && em.key !== 'Bytes' && em.key !== 'Allocs') return '<td class="grp muted">-</td>';
-      const unit = em !== m ? ' <span class="ci">time</span>' : '';
+      const unit = em !== tm ? ' <span class="ci">time</span>' : '';
       const rel = c.Rel && c.Rel[em.key] !== undefined ? c.Rel[em.key] : null;
       const cv = em.key === 'Ns' ? c.CVNs : em.key === 'Cycles' ? c.CVCycles : 0;
-      return `<td class="grp"><b title="median of ${c.N} runs of this commit${cv ? `, spread ${cv.toFixed(1)}%` : ''}${c.Threads ? `, counted over all ${c.Threads} threads` : ''}">${em.fmt(v)}</b>${unit}${rel !== null ? ` <span class="ci ${Math.abs(rel) < 1 ? '' : rel < 0 ? 'better' : 'worse'}" title="master against the latest release of the same library">${pct(rel, 1)} vs release</span>` : ''}</td>`;
+      return `<td class="grp"><b title="median of ${c.N} runs of this commit${cv ? `, spread ${cv.toFixed(1)}%` : ''}${c.Threads ? `, counted over all ${c.Threads} threads` : ''}">${em.fmt(v)}</b>${unit}${rel !== null ? ` <span class="ci ${Math.abs(rel) < 1 ? '' : rel < 0 ? 'better' : 'worse'}" title="master against the latest release of the same library, over the layout seeds both were run under">${pct(rel, 1)} vs release</span>` : ''}</td>`;
     };
     const asyncRow = r => Object.keys(r.Cells).some(isAsync)
-      ? `<tr><td><span class="muted">${r.Object}</span></td><td class="mono muted">${r.Op} (async${(m.key === 'Cycles' || m.key === 'Instrs') ? ', all threads' : ''})</td>${engines.map(e => cell(r, e + 'Async')).join('')}</tr>` : '';
+      ? `<tr><td><span class="muted">${r.Object}</span></td><td class="mono muted">${r.Op} (async${(tm.key === 'Cycles' || tm.key === 'Instrs') ? ', all threads' : ''})</td>${engines.map(e => cell(r, e + 'Async')).join('')}</tr>` : '';
+    const tableRows = rows.filter(r => r.Object.startsWith(ovFork));
     const subjectChip = s => {
-      const link = commitLink(s.SHA, s.Name);
-      const state = !s.Jobs ? ' · <span class="muted">not measured</span>' : ` · <a href="${commitHref(s.Name, s.SHA)}" title="everything measured of this commit">${s.Jobs} job${s.Jobs === 1 ? '' : 's'}, ${s.Runs} runs</a>`;
+      const state = !s.Jobs ? '<span class="muted">not measured</span>' : `<a href="${commitHref(s.Name, s.SHA)}" title="everything measured of this commit">${s.Jobs} job${s.Jobs === 1 ? '' : 's'}, ${s.Runs} runs</a>`;
       const wanted = s.Wanted ? ` · <span class="worse" title="the target points to ${esc(s.Wanted)}, which is not measured yet or does not build; an older commit is shown">stale</span>` : '';
-      return `<div class="card"><h3>${langMark(SUBJECT_LANG[s.Name])}${esc(s.Name)}${s.Target === 'fixed' ? ' <span class="muted" style="text-transform:none">(fixed version)</span>' : ''}</h3><div class="sub">${esc(s.Label)} · ${link}${state}${wanted}</div></div>`;
+      return `<tr><td>${langMark(SUBJECT_LANG[s.Name])}<a href="#/repo/${encodeURIComponent(s.Name)}">${esc(s.Name)}</a></td><td>${esc(s.Label)}${s.Target === 'fixed' ? ' <span class="muted">(fixed version)</span>' : ''}</td><td>${commitLink(s.SHA, s.Name)}</td><td>${state}${wanted}</td></tr>`;
     };
-    app.innerHTML = `<h1>Operations</h1>
-      <div class="toolbar">${metricTabs()}<div class="tabs" id="opsMode"><button data-mode="master" class="${opsMode === 'master' ? 'active' : ''}" title="every library at the head of its main branch">master</button><button data-mode="release" class="${opsMode === 'release' ? 'active' : ''}" title="every library at its latest release">release</button></div>
-        <span class="muted">${opsMode === 'master' ? 'every library at the head of its main branch, with the change against its latest release' : 'every library at its latest release'}; a value is the median over all runs of that commit in every job that measured it, and idle time adds runs</span></div>
-      <div class="cards">${d.Subjects.map(subjectChip).join('')}</div>
-      <div class="toolbar chips" id="engsel">${all.map(e => `<a href="#" data-e="${e}" class="chip ${opsHidden.has(e) ? '' : 'commit'}" title="show or hide this column">${engName(e)}</a>`).join(' ')}<a href="#" data-e="*" class="chip">all</a><a href="#" data-e="-" class="chip">dynamic-ssz only</a></div>
-      <div style="overflow-x:auto"><table><thead><tr><th>Object</th><th>Operation</th>${engines.map(e => `<th class="grp">${engHTML(e)}</th>`).join('')}</tr></thead><tbody>
-      ${rows.map((r, i) => `<tr><td>${i > 0 && rows[i - 1].Object === r.Object ? `<span class="muted">${r.Object}</span>` : objName(r.Object)}</td><td class="mono"><a href="#/op/${r.Object}/${r.Op}">${r.Op}</a></td>${engines.map(e => cell(r, e)).join('')}</tr>${asyncRow(r)}`).join('')}
-      </tbody></table></div>${rows.length ? '' : '<p class="muted">no commit of this mode has been measured yet</p>'}
-      <p class="note">HashTreeRoot (async) is the hash tree root with background hashing workers, an operation of the engine above it; a library or version without that option has none.</p>`;
-    bindMetricTabs(viewOps);
-    document.querySelectorAll('#opsMode button').forEach(b => b.onclick = () => { opsMode = b.dataset.mode; localStorage.setItem('opsMode', opsMode); viewOps(); });
-    document.querySelectorAll('#engsel a').forEach(a => a.onclick = (ev => {
+
+    app.innerHTML = `<div class="ovhero"><div><h1>SSZ library benchmarks</h1>
+        <p>Every library decodes, encodes and merkleizes the same real mainnet payloads on one dedicated machine. Shorter bars are better.</p></div>
+        <div class="tabs" id="opsMode"><button data-mode="release" class="${opsMode === 'release' ? 'active' : ''}" title="every library at its latest release">latest releases</button><button data-mode="master" class="${opsMode === 'master' ? 'active' : ''}" title="every library at the head of its main branch, with the change against its latest release">main branches</button></div></div>
+      <div class="toolbar ovbar">
+        <div class="tabs" id="ovFork">${forks.map(f => `<button data-k="${f}" class="${f === ovFork ? 'active' : ''}">${f}</button>`).join('')}</div>
+        <div class="tabs" id="ovPayload">${payloads.map(([k, label]) => `<button data-k="${k}" class="${k === ovPayload ? 'active' : ''}">${label}</button>`).join('')}</div>
+        <div class="tabs" id="ovMetric">${OV_METRICS.map(([k, label]) => `<button data-k="${k}" class="${k === ovMetric ? 'active' : ''}">${label}</button>`).join('')}</div>
+        <label class="check" title="draw one library in the accent colour; the address then carries ?highlight=<library>, for a link">highlight <select id="ovHl"><option value="">no library</option>${(d.Subjects || []).map(x => `<option value="${esc(x.Name)}" ${x.Name === ovHighlight ? 'selected' : ''}>${esc(x.Name)}</option>`).join('')}</select></label>
+      </div>
+      <p class="note ovnote"><b>${object}</b>: ${esc((OBJECT_INFO[object] || '').split('. ').slice(0, 2).join('. ').replace(/\.?$/, '.'))}</p>
+      ${filter}
+      ${rows.length ? `<div class="ovgrid">${cards}${board}</div>` : '<p class="muted">no commit of this mode has been measured yet</p>'}
+      <p class="note">${m.label} per call, the median over all runs of the commit shown for each library${m.key === 'Cycles' || m.key === 'Instrs' ? ' (hardware counters of the measured thread; a library without them is left out)' : ''}. "parallel" is the hash tree root with background hashing workers. A bar with a break runs beyond the scale of its chart. ${opsMode === 'master' ? '▲ ▼ is the change of a main branch against the latest release of the same library. ' : ''}Click a bar for the history of that operation; how far two measurements of the same code differ is on the <a href="#/noise">noise floor</a> page.</p>
+      <details class="ovmore"><summary>Versions measured</summary>
+        <table class="facts"><thead><tr><th>Library</th><th>Version</th><th>Commit</th><th>Measured</th></tr></thead><tbody>${(d.Subjects || []).map(subjectChip).join('')}</tbody></table></details>
+      <details class="ovmore" id="ovAll"${localStorage.getItem('ovAll') === '1' ? ' open' : ''}><summary>Every number: all ${ovFork} payloads and operations as a table</summary>
+        <div class="toolbar">${metricTabs()}</div>
+        <table><thead><tr><th>Object</th><th>Operation</th>${engines.map(e => `<th class="grp">${engHTML(e)}</th>`).join('')}</tr></thead><tbody>
+        ${tableRows.map((r, i) => `<tr><td>${i > 0 && tableRows[i - 1].Object === r.Object ? `<span class="muted">${r.Object}</span>` : objName(r.Object)}</td><td class="mono"><a href="#/op/${r.Object}/${r.Op}">${r.Op}</a></td>${engines.map(e => cell(r, e)).join('')}</tr>${asyncRow(r)}`).join('')}
+        </tbody></table></details>`;
+
+    const pick = (id, set) => document.querySelectorAll(`#${id} button`).forEach(b => b.onclick = () => { set(b.dataset.k); viewOverview(); });
+    pick('ovFork', k => { ovFork = k; localStorage.setItem('ovFork', k); });
+    pick('ovPayload', k => { ovPayload = k; localStorage.setItem('ovPayload', k); });
+    pick('ovMetric', k => { ovMetric = k; localStorage.setItem('ovMetric', k); });
+    bindMetricTabs(() => viewOverview());
+    document.getElementById('ovHl').onchange = ev => {
+      ovHighlight = ev.target.value;
+      localStorage.setItem('ovHighlight', ovHighlight);
+      history.replaceState(null, '', ovHighlight ? '#/?highlight=' + encodeURIComponent(ovHighlight) : '#/');
+      viewOverview();
+    };
+    document.querySelectorAll('#opsMode button').forEach(b => b.onclick = () => { opsMode = b.dataset.mode; localStorage.setItem('opsMode', opsMode); viewOverview(); });
+    document.querySelectorAll('.ovcard .tabs[data-fam] button').forEach(b => b.onclick = () => { ovVariant[b.parentNode.dataset.fam] = b.dataset.op; localStorage.setItem('ovVariant', JSON.stringify(ovVariant)); viewOverview(); });
+    const more = document.getElementById('ovAll');
+    if (more) more.ontoggle = () => localStorage.setItem('ovAll', more.open ? '1' : '0');
+    document.querySelectorAll('.ovfilter a').forEach(a => a.onclick = ev => {
       ev.preventDefault();
-      const e = a.dataset.e;
-      if (e === '*') opsHidden = new Set();
-      else if (e === '-') opsHidden = new Set(all.filter(x => !['Codegen', 'Reflection'].includes(x)));
+      const set = a.dataset.set, e = a.dataset.e;
+      if (set === 'all') opsHidden = new Set();
+      else if (set === 'go') opsHidden = new Set(all.filter(x => engLang(x) !== 'go'));
+      else if (set === 'native') opsHidden = new Set(all.filter(x => ['java', 'typescript'].includes(engLang(x))));
       else if (opsHidden.has(e)) opsHidden.delete(e); else opsHidden.add(e);
       localStorage.setItem('opsHidden', JSON.stringify([...opsHidden]));
-      viewOps();
+      viewOverview();
+    });
+    // The detail of a bar on hover: every figure of the library there.
+    document.querySelectorAll('.ovcard .bars').forEach(el => bindCallouts(el, '.brow', row => {
+      const e = row.dataset.e, r = byLeaf[object + '/' + row.dataset.op], c = r && r.Cells[e];
+      if (!c) return '';
+      const s = subjects[c.Subject] || {}, rel = c.Rel || {};
+      const line = (label, key, fmt) => `<tr><td>${label}</td><td class="num">${c[key] > 0 || key === 'Bytes' || key === 'Allocs' ? fmt(c[key]) : '-'}</td><td class="num">${rel[key] !== undefined ? stepPct(rel[key]) : ''}</td></tr>`;
+      return `<div><b>${engHTML(e)}${isAsync(e) ? ' · parallel hashing' : ''}</b> <span class="muted">${esc(s.Label || '')} ${short(s.SHA || '').slice(0, 8)}</span></div>
+        <table class="facts"><thead><tr><th>${esc(object)} · ${esc(row.dataset.op)}</th><th class="num">per call</th><th class="num">${opsMode === 'master' ? 'vs release' : ''}</th></tr></thead><tbody>
+        ${line('time', 'Ns', fmtNs)}${line('cycles', 'Cycles', fmtNum)}${line('instructions', 'Instrs', fmtNum)}${line('memory', 'Bytes', fmtBytes)}${line('allocations', 'Allocs', fmtNum)}</tbody></table>
+        <div class="muted small">median of ${c.N} run${c.N === 1 ? '' : 's'}${c.CVNs ? `, spread ${c.CVNs.toFixed(1)}%` : ''} · click for the history</div>`;
     }));
   }
 
@@ -1293,7 +1448,7 @@
         <select id="prLeaf">${prMode === 'rel' ? `<option value="">all operations (geomean)</option>` : ''}${leaves.map(l => `<option value="${l}" ${l === leaf ? 'selected' : ''}>${l.replace('/', ' / ')}</option>`).join('')}</select>
         <span class="muted">${measured.length} of ${count} commits measured</span></div>
       ${measured.length ? '<div class="chart h300"><canvas id="prc"></canvas></div>' : '<p class="muted">no commit of this pull request has been measured yet</p>'}
-      <p class="note">The commits of the pull request, oldest first. A push is measured at its head, so commits pushed together share one measurement at the last of them. "Against the base" is the full effect of the pull request at that commit. "Against the previous measured commit" is what came in since; it compares two separate jobs and is less exact than a job's own comparison.</p>
+      <p class="note">The commits of the pull request, oldest first. A push is measured at its head, so commits pushed together share one measurement at the last of them. "Against the base" is the full effect of the pull request at that commit. "Against the previous measured commit" is what came in since, over the layout seeds both heads were run under; it compares runs of separate jobs and is less exact than a job's own comparison. The measured values follow those changes from head to head.</p>
       <table><thead><tr><th>Commit</th><th>Subject</th><th>Committed</th><th>Job</th><th>Against the base</th><th>Against the previous measured commit</th><th title="size of the compiled benchmark code and of the generated SSZ source at this commit, summed over the harness packages, with the change against the base">Code · generated</th></tr></thead><tbody>
       ${d.Rows.map(r => { const j = r.Job; const prev = r.Previous ? d.Rows.find(x => x.Job && x.Job.ID === r.Previous) : null; return `<tr class="${j ? '' : 'unmeasured'}"><td>${commitLink(r.SHA)}${r.Detached ? ' <span class="chip" title="measured earlier; a force push took this commit out of the branch">earlier head</span>' : ''}</td>
         <td class="desc">${esc(r.Subject)}</td><td class="muted">${when(r.Time)}</td>
@@ -1319,7 +1474,11 @@
       if (!res) return null;
       const M = res[metricFor(m, e).key];
       if (unmeasured(M)) return null;
-      return prMode === 'abs' ? M.Head : delta(M);
+      if (prMode !== 'abs') return delta(M);
+      // The heads differ in these by their changes over shared layout
+      // seeds.
+      const k = metricFor(m, e).key, sh = r.Shared && r.Shared[e + '/' + leaf];
+      return sh && (sh[k] > 0 || k === 'Bytes' || k === 'Allocs') ? sh[k] : null;
     };
     const fmtY = v => prMode === 'abs' ? m.fmt(v) : pct(v, 2);
     chart('prc', {
@@ -1351,7 +1510,7 @@
         if (!l) return '';
         return `<div class="card"><h3><i class="legend"><i style="background:${COLORS[i]}"></i></i>${engHTML(e)}</h3><div class="big">${fmtNs(l.Ns.Head)}</div><div class="sub">${fmtBytes(l.Bytes.Head)} · ${fmtNum(l.Allocs.Head)} allocs/op · latest head (job <a href="#/job/${l.JobID}">#${l.JobID}</a>)</div>${t && t.N >= 3 ? `<div class="sub">master trend ${pct(t.SlopePct30d, 1)} / 30d over ${t.N} points (R² ${t.R2.toFixed(2)}), projected ${fmtNs(t.Projected30d)}</div>` : ''}${n ? `<div class="sub">noise floor p95 |Δ| ${n.toFixed(2)}%</div>` : ''}${la ? `<div class="sub">async: <b>${latest(a)}</b>${ta && ta.N >= 3 ? `, trend ${pct(ta.SlopePct30d, 1)} / 30d` : ''}${v.Noise[a] ? `, noise floor p95 ${v.Noise[a].toFixed(2)}%` : ''}</div>` : ''}</div>`;
       }).join('')}</div>
-      <div class="toolbar">${metricTabs()}<span class="muted">master history: head value of every ${esc(main)} job, newest right</span></div>
+      <div class="toolbar">${metricTabs()}<span class="muted">master history: every measured ${esc(main)} commit, the points differing by the changes over shared layout seeds, newest right</span></div>
       <div class="chart h300"><canvas id="hc"></canvas></div>
       <h2>Every job</h2>
       <table><thead><tr><th>Job</th><th>Kind</th><th>Repository</th><th>Branch</th><th>Head</th><th>Base</th>${engines.map(e => `<th class="grp">${engHTML(e)}</th>`).join('')}</tr></thead><tbody>
@@ -1364,12 +1523,15 @@
       </tbody></table>`;
     bindMetricTabs(() => viewOp(object, op));
     destroyCharts();
-    const pts = v.History.slice().reverse().filter(row => row.Job.Branch === main && row.Job.Kind !== 'noise' && row.Job.Finished);
+    // One point per head commit, at its first job, with its value in the
+    // chain of the commits.
+    const shared = v.Shared || {}, drawn = new Set();
+    const pts = v.History.slice().reverse().filter(row => row.Job.Branch === main && row.Job.Kind !== 'noise' && row.Job.Finished && shared[row.Job.HeadSHA] && !drawn.has(row.Job.HeadSHA) && drawn.add(row.Job.HeadSHA));
     // The async hashing is a dashed line in the colour of its engine; on a
     // counter tab a job that counted one thread of it only leaves a gap.
-    const datasets = v.Engines.filter(e => pts.some(row => row.Results[e])).map(e => { const i = engines.indexOf(baseEngine(e)); return {
+    const datasets = v.Engines.filter(e => pts.some(row => row.Results[e] && shared[row.Job.HeadSHA][e])).map(e => { const i = engines.indexOf(baseEngine(e)); return {
       label: engName(e) + (isAsync(e) ? ' (async)' : ''), borderColor: COLORS[i % COLORS.length], backgroundColor: COLORS[i % COLORS.length], borderDash: isAsync(e) ? [5, 3] : undefined, pointRadius: 3, borderWidth: 1.5, tension: 0.1, spanGaps: true,
-      data: pts.map(row => { const r = row.Results[e]; return r && metricFor(m, e, r) === m ? { x: when(row.Job.Finished), y: r[m.key].Head, j: row.Job } : null; }).filter(Boolean),
+      data: pts.map(row => { const r = row.Results[e], sv = shared[row.Job.HeadSHA][e]; return r && sv && sv[m.key] > 0 && metricFor(m, e, r) === m ? { x: when(row.Job.Finished), y: sv[m.key], j: row.Job } : null; }).filter(Boolean),
     }; });
     chart('hc', {
       type: 'line',
@@ -1383,34 +1545,14 @@
     });
   }
 
+  // Two commits are compared on the commit page of the second, with the
+  // first as its base: that page has the statistics. The old address of
+  // the comparison leads there.
   async function viewCompare(params) {
     const a = params.get('a') || '', b = params.get('b') || '';
+    if (!a || !b) { location.replace('#/repos'); return; }
     const d = await get(`/api/compare?a=${encodeURIComponent(a)}&b=${encodeURIComponent(b)}`);
-    const m = curMetric(false);
-    const key = { ns: ['Ns', 'NsDelta'], cycles: ['Cycles', 'CyclesDelta'], instrs: ['Instrs', 'InstrsDelta'], bytes: ['Bytes', 'BytesDelta'], allocs: ['Allocs', 'AllocsDelta'] }[METRICS[metric] && !METRICS[metric].extra ? metric : 'cycles'];
-    let body = '';
-    if (a && b) {
-      if (d.AJob && d.BJob) {
-        body = `<div class="cards">
-          <div class="card"><h3>A</h3><div class="mono">${commitLink(d.A)}</div><div class="sub">job <a href="#/job/${d.AJob.ID}">#${d.AJob.ID}</a> (${d.ASide}) · ${when(d.AJob.Finished)}</div></div>
-          <div class="card"><h3>B</h3><div class="mono">${commitLink(d.B)}</div><div class="sub">job <a href="#/job/${d.BJob.ID}">#${d.BJob.ID}</a> (${d.BSide}) · ${when(d.BJob.Finished)}</div></div>
-          <div class="card"><h3>Source</h3><div class="big">${d.AJob.ID === d.BJob.ID ? 'same job' : 'different jobs'}</div><div class="sub">${d.AJob.ID === d.BJob.ID ? 'interleaved measurement' : 'measured at different times; the noise floor applies on top'}</div></div></div>
-          <div class="toolbar">${metricTabs()}</div>
-          <table><thead><tr><th>Engine</th><th>Object</th><th>Operation</th><th class="num">A</th><th class="num">B</th><th class="num">Δ</th></tr></thead><tbody>
-          ${d.Rows.map(r => { const dl = r[key[1]]; return `<tr><td>${engHTML(r.Engine)}</td><td>${r.Object}</td><td class="mono"><a href="#/op/${r.Object}/${r.Op}">${opLabel(r.Engine, r.Op)}</a></td><td class="num">${m.fmt(r.A[key[0]])}</td><td class="num">${m.fmt(r.B[key[0]])}</td><td class="num"><span class="badge ${Math.abs(dl) < 1 ? 'same' : dl < 0 ? 'better' : 'worse'}">${pct(dl)}</span></td></tr>`; }).join('')}
-          </tbody></table>`;
-      } else body = '<p class="err">One of the commits has no finished measurement.</p>';
-    }
-    app.innerHTML = `<h1>Compare two commits</h1>
-      <form id="cmp" class="toolbar"><label>A <input type="text" name="a" value="${esc(a)}" placeholder="sha, branch or tag"></label><label>B <input type="text" name="b" value="${esc(b)}" placeholder="sha, branch or tag"></label><button class="btn" type="submit">Compare</button></form>
-      <p class="note">Values come from the newest finished job that measured each commit, as head or base.</p>
-      ${body}
-      <h2>Measured commits <span class="muted small">click a pair to compare its two sides</span></h2>
-      <table><thead><tr><th>Job</th><th>Kind</th><th>Branch</th><th>Head</th><th>Base</th><th>Finished</th><th></th></tr></thead><tbody>
-      ${d.Jobs.filter(j => j.State === 'done').map(j => `<tr><td><a href="#/job/${j.ID}">#${j.ID}</a></td><td><span class="chip ${j.Kind}">${j.Kind}</span></td><td class="mono">${esc(j.Branch)}</td><td>${commitLink(j.HeadSHA)} <span class="muted">${esc(j.HeadDesc).replace(/^[0-9a-f]{7} /, '')}</span></td><td>${commitLink(j.BaseSHA, j.Subject)} <span class="muted">${esc(j.BaseRef)}</span></td><td class="muted">${when(j.Finished)}</td><td><a href="#/compare?a=${j.BaseSHA}&b=${j.HeadSHA}">compare</a></td></tr>`).join('')}
-      </tbody></table>`;
-    document.getElementById('cmp').onsubmit = ev => { ev.preventDefault(); const f = ev.target; location.hash = `#/compare?a=${encodeURIComponent(f.a.value.trim())}&b=${encodeURIComponent(f.b.value.trim())}`; };
-    bindMetricTabs(() => viewCompare(params));
+    location.replace(commitHref((d.BJob && d.BJob.Subject) || 'dynamic-ssz', d.B || b, d.A || a));
   }
 
   async function viewNoise() {
@@ -1428,16 +1570,32 @@
         </tbody></table>`;
     };
     const draw = () => {
-      app.innerHTML = `<h1>Noise floor</h1>
+      const p95 = d.Rows.map(r => st(r).P95Abs);
+      app.innerHTML = `${overviewTabs('Noise floor')}
+        <p class="note">How far two measurements of the same code lie apart on this machine. A change of an operation counts only when it is larger than this floor for that operation, so the floor is what the smallest visible change is.</p>
         <div class="cards">
           <div class="card"><h3>Self-comparisons</h3><div class="big">${d.Jobs}</div><div class="sub">the newest pairs of runs of one commit under the same layout seeds in different jobs (idle refinement repeats them), and jobs that measured one commit on both sides</div></div>
           ${Object.entries(d.PerRunner || {}).map(([name, st]) => `<div class="card"><h3>|Δ time| on ${esc(name)}</h3><div class="big">${st.MedianAbs.toFixed(2)}% <span class="muted">median</span> · ${st.P95Abs.toFixed(2)}% <span class="muted">p95</span></div><div class="sub">over all operations and self-comparisons of this machine</div></div>`).join('')}
           <div class="card"><h3>Steal ticks kept</h3><div class="big">${d.Steal}</div><div class="sub">hypervisor steal during kept runs (runs with steal are repeated once)</div></div>
         </div>
         <div class="toolbar">${metricTabs()}<span class="muted">per operation: |Δ| between the two sides of identical binaries; green p95 below 1%, red above 3%</span></div>
+        ${p95.length ? `<h2>Operations by their noise <span class="muted small">p95 |Δ ${m.label.toLowerCase()}| of ${p95.length} operations</span></h2><div class="chart h220"><canvas id="nh"></canvas></div>` : ''}
         <div id="ntable">${render()}</div>
         <h2>Noise jobs</h2>${jobRows(d.JobList || [])}`;
       bindMetricTabs(draw);
+      destroyCharts();
+      // How many operations repeat how exactly.
+      const edges = [0.25, 0.5, 1, 2, 3, 5], labels = ['below 0.25%', '0.25 to 0.5%', '0.5 to 1%', '1 to 2%', '2 to 3%', '3 to 5%', 'above 5%'];
+      const counts = labels.map(() => 0);
+      p95.forEach(v => { let i = edges.findIndex(e => v < e); if (i < 0) i = edges.length; counts[i]++; });
+      const css = getComputedStyle(document.body);
+      chart('nh', {
+        type: 'bar',
+        data: { labels, datasets: [{ label: 'operations', data: counts, backgroundColor: css.getPropertyValue('--acc').trim(), borderRadius: 4, maxBarThickness: 70 }] },
+        options: { responsive: true, maintainAspectRatio: false, animation: false,
+          scales: { x: { grid: { display: false }, title: { display: true, text: 'p95 difference between two measurements of the same code' } }, y: { beginAtZero: true, ticks: { precision: 0 }, title: { display: true, text: 'operations' } } },
+          plugins: { legend: { display: false }, tooltip: { callbacks: { label: ctx => `${ctx.parsed.y} operation${ctx.parsed.y === 1 ? '' : 's'} (${(ctx.parsed.y / p95.length * 100).toFixed(0)}%)` } } } },
+      });
       app.querySelectorAll('th.sortable').forEach(th => th.onclick = () => { sortKey = sortKey === th.dataset.k ? 'leaf' : th.dataset.k; document.getElementById('ntable').innerHTML = render(); app.querySelectorAll('th.sortable').forEach(t => t.onclick = th.onclick); });
     };
     draw();
@@ -1458,15 +1616,16 @@
     const [path, query] = hash.slice(1).split('?');
     const params = new URLSearchParams(query || '');
     const parts = path.split('/').filter(Boolean);
-    document.querySelectorAll('header nav a').forEach(a => a.classList.toggle('active', a.dataset.nav === (parts[0] || 'dash') || (['jobs', 'job', 'pr'].includes(parts[0]) && a.dataset.nav === 'dash') || (['repo', 'commit'].includes(parts[0]) && a.dataset.nav === 'repos') || (parts[0] === 'op' && a.dataset.nav === 'ops')));
+    const section = !parts.length || ['ops', 'op'].includes(parts[0]) ? 'ops' : ['repos', 'repo', 'commit', 'compare'].includes(parts[0]) ? 'repos' : 'dash';
+    document.querySelectorAll('header nav a').forEach(a => a.classList.toggle('active', a.dataset.nav === section));
     try {
-      if (parts.length === 0) { await viewDash(); scheduleRefresh(30000); }
+      if (parts.length === 0 || parts[0] === 'ops') await viewOverview(params);
+      else if (parts[0] === 'activity') { await viewDash(); scheduleRefresh(30000); }
       else if (parts[0] === 'jobs') await viewJobs(params.get('kind'));
       else if (parts[0] === 'job' && parts[2] === 'leaf') await viewLeaf(parts[1], parts[3], parts[4], parts.slice(5).join('/'));
       else if (parts[0] === 'job') await viewJob(parts[1]);
       else if (parts[0] === 'repos') await viewRepos();
       else if (parts[0] === 'repo') await viewRepo(decodeURIComponent(parts[1] || ''), params.get('page'));
-      else if (parts[0] === 'ops') await viewOps();
       else if (parts[0] === 'commit') await viewCommit(parts[1], parts[2], params);
       else if (parts[0] === 'op') await viewOp(parts[1], parts.slice(2).join('/'));
       else if (parts[0] === 'compare') await viewCompare(params);

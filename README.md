@@ -104,9 +104,42 @@ cycles per nanosecond at 3.584 GHz. Hence:
   takes only the runs of the newest boot both commits were measured in,
   and says so when they have none in common (the comparison then spans a
   reboot and may show its shift as a change).
-- The repository and operations pages chart pooled values per commit
-  across boots: a step at a reboot date on every line at once is the
-  machine, not the code.
+- The repository and operation pages chart values per commit across
+  boots: a step at a reboot date on every line at once is the machine,
+  not the code.
+
+### Two commits from different jobs
+
+The pooled value of a commit is the median over every run of it,
+whatever seeds those were. A seed fixes the layout, and the layout moves
+an operation by more than most changes (GloasState Unmarshal of the same
+code: 164 to 194 ms over twelve seeds), so two commits run under
+different sets of seeds differ in their pooled values by the layouts
+alone. Every comparison of two commits measured in different jobs
+therefore goes through the values per seed (`commit_seed_values`: per
+commit, boot and seed the median of its runs):
+
+- A change between two commits (the change column of the repository
+  page, a pull request head against the main head or against the head
+  before it, master against the release on the operations page, the
+  compare page, two harness versions of one commit) is per operation the
+  median over the seeds both were run under of head ÷ base, within the
+  newest boot both were measured in (over every boot when they share
+  none). An operation the two share no seed of has no change.
+- A chart of several commits (the repository page, the history of an
+  operation, the measured values of a pull request) follows the changes:
+  from one measured commit to the next the charted values differ by
+  their change over the seeds both were run under, and the level of the
+  line is the one that fits the commits' own values best (a commit
+  counting with its number of seeds). The same seeds for every commit
+  would not do: a change of the code moves the layout of every seed, so
+  two commits differ under four common seeds by several percent of
+  layout alone (GloasState Unmarshal under seed 101: 163 ms at one
+  commit, 192 ms at the next, +1.1% over all the seeds the two share).
+  Where two neighbours share no seed the line starts anew at its own
+  level.
+- The pooled value stays what a single commit is quoted with (the
+  operations page, the other libraries' rows).
 
 After a reboot, check before trusting the numbers: `/proc/cmdline`,
 `/proc/irq/default_smp_affinity` (`03`), that the hardware counters count
@@ -504,15 +537,17 @@ routes:
   library) is marked "not measured" with the reason: it gets no numbers
   and no refinement until the adapter or the target changes. `#/repo/<library>`: all of them,
   200 a page, each with its age, its tags and, when measured, the change per engine
-  against the measured commit before it (from the pooled values of both,
-  within one harness version), and charts with one line per operation: its
+  against the measured commit before it (per operation the median over
+  the layout seeds both were run under of head ÷ base, within one harness
+  version and the newest boot both were measured in; an operation the two
+  share no seed of has no change), and charts with one line per operation: its
   time (or cycles) per call at every measured commit, aggregated over the
   payload types (geometric mean, or sum), operations of one kind
   (unmarshalling, marshalling, hashing) sharing a chart. The change column shows one badge per engine or one
   per engine and operation, and engines can be hidden. For the mirrored
   library the page also lists its open pull requests (the daemon stores
   what it polls from GitHub), each head compared with the head of the main
-  branch from the pooled values of both; the pull request's own page has
+  branch in the same way; the pull request's own page has
   every measured head against the job's base. The list is the history of the branch as the repository has it:
   the commits on the branch itself, a merge as one commit. It is read from
   a local repository when the page is built: the mirror, or, for another
@@ -536,11 +571,35 @@ routes:
   refreshes itself.
 - `#/job/<id>/leaf/<Engine>/<Object>/<Op>`: every sample of one leaf as a
   scatter per side with the side means, pooled over the runs of the pair.
-- `#/ops`, `#/op/<Object>/<Op>`: latest values per engine, master history
+- `#/` (also `#/ops`), the overview and the page a visitor lands on: the
+  libraries side by side on one payload (fork and payload are picked at
+  the top), a card per kind of operation (decode, encode, hash tree root)
+  with the libraries as ranked bars, the variants of the operation as
+  tabs of the card, and the standings (per kind the geometric mean over
+  the fork's payloads of a library's time against the best). A bar far
+  beyond the others is drawn with a break, so the rest keep their length.
+  Libraries are shown or hidden by language or one by one; the table of
+  every number is a section below. The state of the machine and the jobs
+  are under `#/activity`.
+- `/svg/benchmarks.svg` (`?theme=dark`, `?fork=gloas`, `?mode=master`,
+  `?highlight=<library>`): the same comparison as an image for a README,
+  the Go libraries and the fastest of each other language on the block
+  and the state.
+- No library is set apart: every bar has the same colour, on the page and
+  in the image. One library can be highlighted, by the selector of the
+  overview or by `?highlight=<library>` (`#/?highlight=fastssz`,
+  `/svg/benchmarks.svg?highlight=fastssz`); the others are then grey.
+- `#/op/<Object>/<Op>`: latest values per engine, master history
   chart with the metric switch, trend and 30-day projection, every job that
-  measured the operation.
-- `#/compare?a=<ref>&b=<ref>`: any two measured commits per operation.
-- `#/noise`: per-leaf noise floor (|Δ| of identical binaries) per metric,
+  measured the operation. The chart and the trend have one point per head
+  commit of the main branch, the points differing by the changes over
+  shared layout seeds.
+- Two commits are compared on the commit page of one with the other as
+  its base (`?base=<sha, branch or tag>`, or the field on the page);
+  `#/compare?a=<ref>&b=<ref>` leads there. `/api/compare` still answers
+  with the values of both over their shared layout seeds.
+- `#/noise` (a tab of the activity pages): per-leaf noise floor (|Δ| of
+  identical binaries) per metric, how many operations repeat how exactly,
   sortable by p95 or CV, steal counts.
 - JSON: `/api/status`, `/api/dashboard`, `/api/jobs?kind=&limit=`,
   `/api/job/<id>`, `/api/job/<id>/samples`, `/api/job/<id>/leaf/<e>/<o>/<op>`,
@@ -630,7 +689,8 @@ lists every runner with its state.
   the private key). Without them no check is written.
 - A new head of a branch marks that branch's queued jobs as skipped; the
   running one finishes. `#/pr/<n>` lists every measured head of a pull
-  request against the base and against the head before it.
+  request against the base and against the head before it (the latter
+  over the layout seeds both heads were run under).
 - Pull requests from forks are measured only inside the sandbox
   (`SANDBOX_USER`, `deploy/setup-sandbox.sh`): builds run as an
   unprivileged user without access to private address ranges, benchmark

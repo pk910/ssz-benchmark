@@ -276,6 +276,23 @@ func openDB(path string) (*store, error) {
 			cv_cycles REAL NOT NULL,
 			PRIMARY KEY (subject, sha, harness, engine, object, op)
 		)`,
+		`CREATE TABLE IF NOT EXISTS commit_seed_values (
+			subject TEXT NOT NULL,
+			sha TEXT NOT NULL,
+			harness TEXT NOT NULL,
+			boot TEXT NOT NULL,
+			engine TEXT NOT NULL,
+			object TEXT NOT NULL,
+			op TEXT NOT NULL,
+			seed TEXT NOT NULL,
+			job_id INTEGER NOT NULL,
+			ns REAL NOT NULL,
+			cycles REAL NOT NULL,
+			instrs REAL NOT NULL DEFAULT 0,
+			bytes REAL NOT NULL DEFAULT 0,
+			allocs REAL NOT NULL DEFAULT 0,
+			PRIMARY KEY (subject, sha, harness, boot, engine, object, op, seed)
+		)`,
 		`CREATE TABLE IF NOT EXISTS job_samples (
 			job_id INTEGER PRIMARY KEY,
 			data BLOB NOT NULL
@@ -364,6 +381,9 @@ func openDB(path string) (*store, error) {
 		`ALTER TABLE jobs ADD COLUMN refinement INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE results ADD COLUMN threads INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE commit_values ADD COLUMN threads INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE commit_seed_values ADD COLUMN instrs REAL NOT NULL DEFAULT 0`,
+		`ALTER TABLE commit_seed_values ADD COLUMN bytes REAL NOT NULL DEFAULT 0`,
+		`ALTER TABLE commit_seed_values ADD COLUMN allocs REAL NOT NULL DEFAULT 0`,
 	}
 	for _, stmt := range migrations {
 		_, _ = db.Exec(stmt) // fails when the column exists
@@ -371,7 +391,7 @@ func openDB(path string) (*store, error) {
 	// Libraries renamed after the client that ships them: the rows keyed
 	// by the old name follow (idempotent).
 	for _, r := range [][2]string{{"ethereum-ssz", "lighthouse-ssz"}, {"methodical-ssz", "prysm-ssz"}} {
-		for _, table := range []string{"jobs", "targets", "commit_values"} {
+		for _, table := range []string{"jobs", "targets", "commit_values", "commit_seed_values"} {
 			if _, err := db.Exec(`UPDATE `+table+` SET subject = ? WHERE subject = ?`, r[1], r[0]); err != nil {
 				return nil, fmt.Errorf("rename %s in %s: %w", r[0], table, err)
 			}

@@ -22,6 +22,8 @@ import (
 //	                               base (?base=<sha> or none)
 //	/repo/<library>.md             the commits of a library's main branch
 //	                               with the change at each (?page=N)
+//	/ops.md                        the libraries side by side: standings
+//	                               and time per operation (?mode=release)
 
 // origin is the address the request reached the site under.
 func origin(req *http.Request) string {
@@ -65,6 +67,9 @@ addresses below instead. Text is Markdown; JSON carries every number.
 | /#/pr/<number> | - | /api/pr/<number> |
 | /#/op/<Object>/<Op> | - | /api/op/<Object>/<Op> |
 | /#/noise | - | /api/noise |
+| /#/ and /#/ops, the libraries side by side | /ops.md (?mode=release or master) | /api/ops?mode=release or mode=master |
+| /#/activity (the machine, the queue, the newest jobs) | - | /api/dashboard |
+| /#/compare?a=<ref>&b=<ref> (leads to the commit page of b with a as its base) | /commit/<library>/<b>.md?base=<a> | /api/compare?a=<ref>&b=<ref> |
 
 More: /api/job/<id>/samples (every single run of a job), /raw/<id>/<file>
 (a job's log files, named on its text page), /api/status.
@@ -117,6 +122,17 @@ More: /api/job/<id>/samples (every single run of a job), /raw/<id>/<file>
   (runs of one boot of the machine when both commits have one in common):
   those are the better source for a verdict. A new pull request head gets
   four runs (sixteen seeds) right away.
+
+## Comparing
+
+- Libraries with each other: /ops.md (the standings and, per payload,
+  every library's time to decode, encode and hash it).
+- Two commits of a library: /commit/<library>/<sha>.md?base=<other sha,
+  branch or tag>. They are compared over the layout seeds both were run
+  under.
+- The same comparison as an image: /svg/benchmarks.svg (?theme=dark,
+  ?fork=gloas, ?mode=master, ?highlight=<library>); its labels and
+  values are text.
 
 ## Finding the cause of a regression
 
@@ -334,7 +350,7 @@ func (w *webServer) agentCommit(rw http.ResponseWriter, req *http.Request) {
 		http.NotFound(rw, req)
 		return
 	}
-	p, err := w.commitView(subjectByName(parts[0]), parts[1], req.URL.Query().Get("base"))
+	p, err := w.commitView(subjectByName(parts[0]), parts[1], w.baseRef(subjectByName(parts[0]), req.URL.Query().Get("base")))
 	if err != nil {
 		http.Error(rw, err.Error(), http.StatusInternalServerError)
 		return
@@ -410,7 +426,7 @@ func (w *webServer) agentRepo(rw http.ResponseWriter, req *http.Request) {
 		}
 	}
 	fmt.Fprintf(&sb, "- %d commits on %s, %d measured; page %d of %d (?page=N)\n\n", v.Total, v.Branch, v.Measured, page, max(1, (v.Total+repoPage-1)/repoPage))
-	sb.WriteString("Newest first. The change of a measured commit is against the measured commit before it: per engine the geomean over its operations, the async hashing among them (cycles, time for the async hashing) and how many operations moved by 1% or more (faster/slower). Per-operation detail is on the commit's page.\n\n")
+	sb.WriteString("Newest first. The change of a measured commit is against the measured commit before it, per operation the median over the layout seeds both were run under: per engine the geomean over its operations, the async hashing among them (cycles, time for the async hashing) and how many operations moved by 1% or more (faster/slower). Per-operation detail is on the commit's page.\n\n")
 	change := func(c repoCommit, what string) string {
 		switch {
 		case c.Compared:
@@ -435,7 +451,7 @@ func (w *webServer) agentRepo(rw http.ResponseWriter, req *http.Request) {
 		if branch == "" {
 			branch = "the main branch"
 		}
-		fmt.Fprintf(&sb, "## Open pull requests\n\nNewest first. The change of a measured head is against the head of %s, from the pooled values of both within one harness version. Every measured head of a pull request, with the job's own comparison against its base: %s/api/pr/<number>.\n\n", branch, o)
+		fmt.Fprintf(&sb, "## Open pull requests\n\nNewest first. The change of a measured head is against the head of %s, over the layout seeds both were run under, within one harness version. Every measured head of a pull request, with the job's own comparison against its base: %s/api/pr/<number>.\n\n", branch, o)
 		fmt.Fprintf(&sb, "| pull request | branch | head | title | change against the head of %s |\n|---|---|---|---|---|\n", branch)
 		for _, pr := range v.PullRequests {
 			branch := pr.Branch

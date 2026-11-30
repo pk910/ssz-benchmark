@@ -537,6 +537,13 @@ func TestExtraFigures(t *testing.T) {
 		t.Fatal("a diagnostic counter entered the statistics")
 	}
 	r := &runner{cfg: &config{counterPairs: true}}
+	// A parallel hashing gets every benchmark cpu, the measuring thread the first.
+	for cpus, want := range map[string]string{"2,3,4": "2,3,4", "2-4": "2,3,4", "2": "2", "1, 6-7": "1,6,7"} {
+		r.cfg.cpus = cpus
+		if got := r.parallelCPUs(); got != want || r.mutatorCPU() != strings.Split(want, ",")[0] {
+			t.Fatalf("cpus %q: parallel %q, mutator %q", cpus, got, r.mutatorCPU())
+		}
+	}
 	pair := func(pass int, seed string) string { return r.passEnv("Codegen", pass, seed)[0] }
 	if pair(0, "101") == pair(1, "202") || pair(0, "101") != pair(2, "303") || pair(0, "101") == pair(0, "1101") {
 		t.Fatalf("pairs %s %s %s %s", pair(0, "101"), pair(1, "202"), pair(2, "303"), pair(0, "1101"))
@@ -617,6 +624,139 @@ func TestLibraryTargetsAndPooledValues(t *testing.T) {
 	}
 	if ok, _ := db.targetJobExists(lib.Name, "r1", "h2"); ok {
 		t.Fatal("a job of another adapter version counts")
+	}
+}
+
+// The change of a commit against the one before it pairs the layout seeds
+// both were run under, within the newest boot they share.
+func TestRepoStepsPairSeeds(t *testing.T) {
+	l := leaf{Engine: "Codegen", Object: "State", Op: "Unmarshal"}
+	vals := func(job int64, pooled float64, seeds ...seedValue) map[string]*harnessValues {
+		return map[string]*harnessValues{"h": {job: job, values: map[leaf]commitValue{l: {Ns: pooled, Cycles: pooled * 3}},
+			seeds: map[leaf][]seedValue{l: seeds}}}
+	}
+	sv := func(boot, seed string, job int64, ns float64) seedValue {
+		return seedValue{Boot: boot, Seed: seed, JobID: job, Ns: ns, Cycles: ns * 3}
+	}
+	// The parent was also run under seeds whose layouts are faster: its
+	// pooled value is lower although the commit changed nothing.
+	parent := vals(2, 168, sv("b1", "101", 1, 193), sv("b1", "202", 1, 183), sv("b1", "303", 1, 194), sv("b1", "404", 1, 175),
+		sv("b1", "1101", 2, 164), sv("b1", "1202", 2, 169), sv("b1", "1303", 2, 164), sv("b1", "1404", 2, 165))
+	head := vals(3, 188, sv("b1", "101", 3, 193), sv("b1", "202", 3, 183), sv("b1", "303", 3, 194), sv("b1", "404", 3, 175))
+	engines, steps, ok := compareValues(head, parent)
+	if !ok || steps[l].ns != 1 || steps[l].cycles != 1 || len(engines) != 1 || engines[0].Geomean != 0 || engines[0].Slower != 0 {
+		t.Fatalf("same values under the shared seeds: %+v %+v %v", engines, steps, ok)
+	}
+	// A real change shows as the median of the per-seed ratios.
+	slower := vals(3, 200, sv("b1", "101", 3, 193*1.1), sv("b1", "202", 3, 183*1.1), sv("b1", "303", 3, 194*1.5), sv("b1", "404", 3, 175*1.1))
+	if engines, steps, _ := compareValues(slower, parent); math.Abs(steps[l].ns-1.1) > 1e-9 || engines[0].Slower != 1 {
+		t.Fatalf("a slower commit: %+v %+v", engines, steps)
+	}
+	// Values of another boot do not pair while the two share a boot.
+	rebooted := vals(5, 150, sv("b1", "101", 3, 193), sv("b2", "101", 5, 150), sv("b2", "202", 5, 150))
+	if _, steps, _ := compareValues(rebooted, parent); steps[l].ns != 1 {
+		t.Fatalf("the shared boot: %+v", steps)
+	}
+	// Without a shared boot the seeds pair across boots.
+	other := vals(5, 150, sv("b2", "101", 5, 193*2), sv("b3", "101", 6, 193*4))
+	if _, steps, _ := compareValues(other, parent); steps[l].ns != 3 {
+		t.Fatalf("no shared boot: %+v", steps)
+	}
+	// No seed in common: the operation has no change, and no engine row.
+	apart := vals(4, 150, sv("b1", "5101", 4, 150))
+	if engines, steps, ok := compareValues(apart, parent); !ok || steps[l] != (commitStep{}) || len(engines) != 0 {
+		t.Fatalf("no shared seed: %+v %+v %v", engines, steps, ok)
+	}
+
+	// From the jobs to the page: c1 is run under two more seeds than c2.
+	db, err := openDB(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(head, base string, seeds []string, ns []float64) {
+		j := &job{Kind: kindCommit, Branch: "master", Targets: targetMaster, HeadSHA: head, BaseSHA: base}
+		if err := db.insertJob(j); err != nil {
+			t.Fatal(err)
+		}
+		samples := make([]sample, 0, len(ns))
+		for i, v := range ns {
+			samples = append(samples, sample{JobID: j.ID, Side: "head", Engine: l.Engine, Object: l.Object, Op: l.Op, Seed: seeds[i], Pass: i, Iters: 1, Ns: v, Cycles: v * 3})
+		}
+		if err := db.insertSamples(samples); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.db.Exec(`UPDATE jobs SET state = ?, harness = 'h', boot_id = 'b1', finished = ? WHERE id = ?`, stateDone, j.ID, j.ID); err != nil {
+			t.Fatal(err)
+		}
+		done, _ := db.getJob(j.ID)
+		if err := db.updateCommitValues(done); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run("c1", "c0", []string{"101", "202"}, []float64{190, 180})
+	run("c1", "c0", []string{"1101", "1202"}, []float64{160, 162})
+	run("c2", "c1", []string{"101", "202"}, []float64{190, 180})
+	var rows int
+	if err := db.db.QueryRow(`SELECT count(*) FROM commit_seed_values WHERE sha = 'c1' AND boot = 'b1'`).Scan(&rows); err != nil || rows != 4 {
+		t.Fatalf("values per seed of c1: %d, %v", rows, err)
+	}
+	w := &webServer{cfg: &config{mainBranch: "master", dataDir: t.TempDir()}, db: db}
+	v, err := w.repoView(subjectByName(subjectDynSSZ), 0, 10, true)
+	if err != nil || len(v.Commits) != 2 || v.Commits[0].SHA != "c2" || !v.Commits[0].Compared || len(v.Commits[0].Steps) != 1 {
+		t.Fatalf("page: %+v, %v", v, err)
+	}
+	// The charted values of both are level, as c2 changed nothing: the
+	// pooled values are 185 for c2 and 171 for c1 over its four seeds.
+	if c := v.Commits[0]; c.Steps[0] != [2]float64{1, 1} || math.Abs(c.Values[0][0]-v.Commits[1].Values[0][0]) > 1e-9 || c.Values[0][0] <= 171 || c.Values[0][0] >= 185 {
+		t.Fatalf("c2 against c1: steps %v values %v, c1 values %v", c.Steps, c.Values, v.Commits[1].Values)
+	}
+	if vals, _ := db.commitValues(subjectDynSSZ, "c1"); len(vals) != 1 || vals[0].Ns != 171 {
+		t.Fatalf("pooled value of c1: %+v", vals)
+	}
+
+	// The same pairing behind the other comparisons of two commits.
+	pairs, err := db.commitPairs(subjectDynSSZ, "h", "c2", "c1")
+	if p := pairs[l]; err != nil || p.Seeds != 2 || p.Ratio.Ns != 1 || p.Ratio.Cycles != 1 || p.Head.Ns != 185 || p.Base.Ns != 185 {
+		t.Fatalf("c2 against c1 over their shared seeds: %+v, %v", pairs, err)
+	}
+	step := stepResults(pairs)
+	if len(step) != 1 || step[0].Ns.Delta != 0 || step[0].Ns.PN != 2 || step[0].Ns.Base != 185 || geomeanCycles(step) != 0 {
+		t.Fatalf("step results: %+v", step)
+	}
+	if out := stepResults(map[leaf]seedPair{l: {}}); len(out) != 0 {
+		t.Fatalf("an operation without a shared seed has a step: %+v", out)
+	}
+	run("c3", "c2", []string{"101", "202"}, []float64{209, 198})
+	if pairs, _ := db.commitPairs(subjectDynSSZ, "h", "c3", "c1"); math.Abs(pairs[l].Ratio.Ns-1.1) > 1e-9 {
+		t.Fatalf("c3 against c1: %+v", pairs)
+	}
+
+	// A chart of several commits (oldest first) follows their changes
+	// over shared seeds. The second commit is the first one's code under
+	// two seeds only, both slow layouts: its line stays level. The third
+	// is 10% slower under the seeds it shares with the second.
+	history := [][]seedValue{
+		{sv("b1", "101", 1, 190), sv("b1", "202", 1, 190), sv("b1", "1101", 2, 160), sv("b1", "1202", 2, 160)},
+		{sv("b1", "101", 3, 190), sv("b1", "202", 3, 190)},
+		nil,
+		{sv("b1", "101", 4, 209), sv("b1", "202", 4, 209)},
+	}
+	values, have := chainValues(history)
+	if !have[0] || !have[1] || have[2] || !have[3] {
+		t.Fatalf("measured commits: %v", have)
+	}
+	if math.Abs(values[1].Ns/values[0].Ns-1) > 1e-9 || math.Abs(values[3].Ns/values[1].Ns-1.1) > 1e-9 || math.Abs(values[3].Cycles/values[1].Cycles-1.1) > 1e-9 {
+		t.Fatalf("the chain does not follow the changes: %+v", values)
+	}
+	// Its level fits the commits' own values, each counting with its seeds.
+	level := math.Exp((4*math.Log(175) + 2*math.Log(190) + 2*math.Log(209/1.1)) / 8)
+	if math.Abs(values[0].Ns-level) > 1e-6 {
+		t.Fatalf("level %v, want %v", values[0].Ns, level)
+	}
+	// Two neighbours without a shared seed: each stands at its own value.
+	apartValues, _ := chainValues([][]seedValue{{sv("b1", "101", 1, 190)}, {sv("b1", "5101", 2, 150)}})
+	if math.Abs(apartValues[0].Ns-190) > 1e-9 || math.Abs(apartValues[1].Ns-150) > 1e-9 {
+		t.Fatalf("no shared seed: %+v", apartValues)
 	}
 }
 

@@ -202,12 +202,21 @@ func (w *webServer) apiCommit(rw http.ResponseWriter, req *http.Request) {
 		http.NotFound(rw, req)
 		return
 	}
-	page, err := w.commitView(subjectByName(parts[0]), parts[1], req.URL.Query().Get("base"))
+	page, err := w.commitView(subjectByName(parts[0]), parts[1], w.baseRef(subjectByName(parts[0]), req.URL.Query().Get("base")))
 	if err != nil {
 		http.Error(rw, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	w.writeJSON(rw, page)
+}
+
+// baseRef is the base a commit page was asked for: of the mirrored
+// library it may be a branch or a tag, which is resolved to its commit.
+func (w *webServer) baseRef(sub *subject, base string) string {
+	if sub.mirrored() && base != "" && base != "none" && len(base) != 40 {
+		return w.resolveRef(base)
+	}
+	return base
 }
 
 // commitView pools the runs of a commit and compares them with the runs

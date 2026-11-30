@@ -4,9 +4,15 @@
 # with the kit's policy, the figures sent over the protocol
 # (harness/benchwrap).
 #
-# Operations: Unmarshal (a fresh object, readSszBytes), SizeSSZ (sszSize),
-# Marshal (SSZ.encode, a new buffer), MarshalTo (an SszWriter over a
-# buffer kept across iterations) and HashTreeRoot (hash_tree_root).
+# Operations: Unmarshal (a fresh object, readSszBytes), UnmarshalReader
+# (the library's SszReader over an input stream of the bytes, whose
+# length the stream knows: the library reads a variable-size object as
+# all that is left of the stream), SizeSSZ (sszSize), Marshal (SSZ.encode,
+# a new buffer), MarshalTo and MarshalWriter (an SszWriter over an output
+# stream on a buffer kept across iterations: the library's writer is its
+# one way into a caller's buffer and its stream encoder at once, so both
+# are that call) and HashTreeRoot (hash_tree_root). A stream of unknown
+# length it cannot decode.
 # Objects of a fork: the state, the block, the block set, and (Gloas) the
 # envelope, plus the minimal-preset state and block.
 #
@@ -15,14 +21,14 @@
 # between batches with the counters paused.
 
 import std/[algorithm, os, strutils]
-import faststreams/outputs, stew/ptrops
+import faststreams/[inputs, outputs], stew/ptrops
 import ssz_serialization, ssz_serialization/merkleization
 import ./protocol
 import ./gen_fulu, ./gen_gloas
 
 const
   engine = "Nimbus"
-  ops = ["Unmarshal", "SizeSSZ", "Marshal", "MarshalTo", "HashTreeRoot"]
+  ops = ["Unmarshal", "UnmarshalReader", "SizeSSZ", "Marshal", "MarshalTo", "MarshalWriter", "HashTreeRoot"]
 
 type
   # A payload: the bytes of one or more objects with their roots.
@@ -114,6 +120,20 @@ proc bench[T](s: var Session, ls: seq[Leaf], items: seq[Item], rootOf: proc(v: T
             raiseAssert "decode: " & e.msg
           kept.add v)
       s.finish(l, r, encodes(r.last), "decoded value does not encode back to the input")
+    of "UnmarshalReader":
+      # The library's reader over an input stream of the bytes, into a
+      # fresh object: what SSZ.decode does with its input.
+      let r = s.run(l, items.len, proc(kept: var seq[ref T]) =
+        for it in items:
+          var v = new T
+          try:
+            var stream = unsafeMemoryInput(it.data)
+            var reader = SszReader.init(stream)
+            reader.readValue(v[])
+          except CatchableError as e:
+            raiseAssert "decode: " & e.msg
+          kept.add v)
+      s.finish(l, r, encodes(r.last), "decoded value does not encode back to the input")
     of "SizeSSZ":
       let r = s.run(l, 1, proc(kept: var seq[int]) =
         var size = 0
@@ -130,7 +150,7 @@ proc bench[T](s: var Session, ls: seq[Leaf], items: seq[Item], rootOf: proc(v: T
         if enc != items[i].data:
           ok = false
       s.finish(l, r, ok, "marshal output differs from input")
-    of "MarshalTo":
+    of "MarshalTo", "MarshalWriter":
       # One buffer kept across iterations, an unbuffered output stream
       # over it rewound to its start for every item (the buffer cleared),
       # the library's writer encoding into it. Every item's encoding is

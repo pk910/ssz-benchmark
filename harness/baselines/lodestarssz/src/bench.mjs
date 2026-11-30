@@ -8,13 +8,16 @@
 //
 //   LodestarValue  the structural value: deserialize, serialize,
 //                  value_serializeToBytes into a kept buffer (MarshalTo),
-//                  value_serializedSize, hashTreeRoot(value)
+//                  value_serializedSize, hashTreeRoot(value), and
+//                  GetTree: toViewDU(value), the library's way from a
+//                  value to its merkle tree, with the root of that tree
 //   LodestarTree   the deferred-update tree view: deserializeToViewDU,
 //                  view.serialize, view.serializeToBytes (MarshalTo),
 //                  tree_serializedSize; the view caches every root it
 //                  computes, so HashTreeRoot hashes a fresh view per
 //                  iteration, decoded with the counters paused: the timed
-//                  work is the hash of an uncached tree alone
+//                  work is the hash of an uncached tree alone. It has no
+//                  GetTree: its decoded object is the tree already
 //
 // The hasher is the one Lodestar runs with: the native hashtree binding
 // (@chainsafe/hashtree, a dependency of persistent-merkle-tree), which
@@ -30,7 +33,7 @@ import {Leaf, Session} from "./protocol.mjs";
 
 setHasher(hashtreeHasher);
 
-const OPS = ["Unmarshal", "SizeSSZ", "Marshal", "MarshalTo", "HashTreeRoot"];
+const OPS = ["Unmarshal", "SizeSSZ", "Marshal", "MarshalTo", "HashTreeRoot", "GetTree"];
 
 // The engines: the operations of each representation on a type, with
 // `msg` set when the root wanted is the Message's (a signed object).
@@ -41,6 +44,7 @@ const ENGINES = {
     encodeTo: (type, v, out) => type.value_serializeToBytes(out, 0, v),
     size: (type, v) => type.value_serializedSize(v),
     root: (type, v, msg) => (msg ? type.fields.Message.hashTreeRoot(v.Message) : type.hashTreeRoot(v)),
+    tree: (type, v, msg) => (msg ? type.fields.Message.toViewDU(v.Message) : type.toViewDU(v)).hashTreeRoot(),
   },
   LodestarTree: {
     decode: (type, data) => type.deserializeToViewDU(data),
@@ -88,7 +92,9 @@ async function main() {
     const leaves = {};
     let any = false;
     for (const engine of Object.keys(ENGINES)) {
-      leaves[engine] = OPS.map((op) => new Leaf(engine, obj.name, op)).filter((l) => s.matches(l));
+      // An engine has the operations it has a call for.
+      const ops = OPS.filter((op) => op !== "GetTree" || ENGINES[engine].tree);
+      leaves[engine] = ops.map((op) => new Leaf(engine, obj.name, op)).filter((l) => s.matches(l));
       any ||= leaves[engine].length > 0;
     }
     if (!any) {
@@ -242,6 +248,13 @@ function runLeaf(s, eng, l, type, msg, items, total, decoded, dropDecoded, encod
           s.run(l, () => vs.map((v) => eng.root(type, v, msg)), undefined, rootsEqual);
         }
         break;
+      case "GetTree": {
+        // The value built into its tree and that tree hashed: every
+        // iteration builds a new tree, so nothing is cached between them.
+        const vs = decoded();
+        s.run(l, () => vs.map((v) => eng.tree(type, v, msg)), undefined, rootsEqual);
+        break;
+      }
       default:
         s.skip(l);
     }

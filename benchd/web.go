@@ -36,6 +36,7 @@ type webServer struct {
 	sched   *scheduler // git access and job templates for the admin endpoint
 	runners *runnerAPI // the worker-facing API
 	pages   pageCache
+	seeds   pageCache // the values per seed of a library, for its page
 }
 
 func (w *webServer) handler() (http.Handler, error) {
@@ -81,6 +82,7 @@ func (w *webServer) handler() (http.Handler, error) {
 	mux.HandleFunc("/commit/", w.agentCommit)
 	mux.HandleFunc("/repo/", w.agentRepo)
 	mux.HandleFunc("/repos.md", w.agentRepo)
+	mux.HandleFunc("/ops.md", w.agentOps)
 	mux.HandleFunc("/raw/", w.handleRaw)
 	mux.HandleFunc("/api/status", w.apiStatus)
 	mux.HandleFunc("/api/dashboard", w.apiDashboard)
@@ -95,6 +97,7 @@ func (w *webServer) handler() (http.Handler, error) {
 	mux.HandleFunc("/api/pr/", w.apiPR)
 	mux.HandleFunc("/webhook", w.webhook)
 	mux.HandleFunc("/api/noise", w.apiNoise)
+	mux.HandleFunc("/svg/benchmarks.svg", w.svgBenchmarks)
 	mux.HandleFunc("/admin/queue", w.adminQueue)
 	mux.HandleFunc("/admin/harness", w.adminHarness)
 	mux.HandleFunc("/api/runners", w.apiRunners)
@@ -603,8 +606,12 @@ func (w *webServer) apiPR(rw http.ResponseWriter, req *http.Request) {
 		Step      []engineSummary // head against the previous measured commit
 		Previous  int64           // job of that previous commit
 		Results   []result        // the measured values, for the charts
-		Builds    []buildFact     // what the head and the base were built into
-		Detached  bool            // measured, but no longer part of the branch
+		// Shared holds per operation (engine/object/op) the head's values
+		// for the chart of measured values: the heads differ in them by
+		// their changes over shared layout seeds (chainValues).
+		Shared   map[string]metricSet `json:",omitempty"`
+		Builds   []buildFact          // what the head and the base were built into
+		Detached bool                 // measured, but no longer part of the branch
 	}
 	// The newest job of every head.
 	byHead := map[string]*job{}
@@ -636,8 +643,7 @@ func (w *webServer) apiPR(rw http.ResponseWriter, req *http.Request) {
 		}
 		rows = append(detached, rows...)
 	}
-	var prev []result
-	var prevJob int64
+	var prev *job
 	for i := range rows {
 		r := &rows[i]
 		r.Summaries, r.Step, r.Results, r.Builds = []engineSummary{}, []engineSummary{}, []result{}, []buildFact{}
@@ -653,9 +659,54 @@ func (w *webServer) apiPR(rw http.ResponseWriter, req *http.Request) {
 		}
 		r.Summaries = summaries(r.Results)
 		if prev != nil {
-			r.Step, r.Previous = summaries(stepResults(prev, r.Results)), prevJob
+			r.Previous = prev.ID
+			if prev.Harness == r.Job.Harness {
+				pairs, _ := w.db.commitPairs(r.Job.Subject, r.Job.Harness, r.Job.HeadSHA, prev.HeadSHA)
+				r.Step = summaries(stepResults(pairs))
+			}
 		}
-		prev, prevJob = r.Results, r.Job.ID
+		prev = r.Job
+	}
+	// The values of the measured heads as a chain, harness version by
+	// harness version.
+	heads := map[string][]int{}
+	for i := range rows {
+		if j := rows[i].Job; j != nil && j.State == stateDone {
+			heads[j.Subject+"|"+j.Harness] = append(heads[j.Subject+"|"+j.Harness], i)
+		}
+	}
+	for _, idx := range heads {
+		first := rows[idx[0]].Job
+		shas := make([]string, len(idx))
+		for n, i := range idx {
+			shas[n] = rows[i].Job.HeadSHA
+		}
+		seeds, err := w.db.commitSeeds(first.Subject, first.Harness, shas...)
+		if err != nil {
+			continue
+		}
+		leaves := map[leaf]bool{}
+		for _, per := range seeds {
+			for l := range per {
+				leaves[l] = true
+			}
+		}
+		per := make([][]seedValue, len(idx))
+		for l := range leaves {
+			for n, sha := range shas {
+				per[n] = seeds[sha][l]
+			}
+			values, ok := chainValues(per)
+			for n, i := range idx {
+				if !ok[n] {
+					continue
+				}
+				if rows[i].Shared == nil {
+					rows[i].Shared = make(map[string]metricSet, len(leaves))
+				}
+				rows[i].Shared[joinKey(l.Engine, l.Object, l.Op)] = values[n]
+			}
+		}
 	}
 	w.writeJSON(rw, struct {
 		PR     int
@@ -695,30 +746,35 @@ func prCommits(dataDir, base, head string) []prCommit {
 	return commits
 }
 
-// stepResults pairs the head values of two jobs of the same branch: the
-// earlier head takes the place of the base. The two were measured in
-// separate jobs, so this is less exact than a job's own comparison.
-func stepResults(prev, cur []result) []result {
-	before := map[string]result{}
-	for _, r := range prev {
-		before[joinKey(r.Engine, r.Object, r.Op)] = r
-	}
-	pair := func(a, b metric) metric {
-		m := metric{Base: a.Head, Head: b.Head}
-		if a.Head != 0 {
-			m.Delta = (b.Head - a.Head) / a.Head * 100
+// stepResults are the results of a head against the head before it on the
+// same branch, the earlier one in the place of the base: per operation
+// the two over the layout seeds both were run under, the delta their
+// median ratio. An operation they share no seed of is left out. The two
+// were measured in separate jobs, so this is less exact than a job's own
+// comparison.
+func stepResults(pairs map[leaf]seedPair) []result {
+	pair := func(base, head, ratio float64, seeds int) metric {
+		m := metric{Base: base, Head: head}
+		if ratio > 0 {
+			m.Delta = (ratio - 1) * 100
+			m.MedDelta, m.PMed = m.Delta, m.Delta
+			m.PN = float64(seeds)
 		}
 		return m
 	}
-	var out []result
-	for _, r := range cur {
-		p, ok := before[joinKey(r.Engine, r.Object, r.Op)]
-		if !ok {
+	out := make([]result, 0, len(pairs))
+	for l, p := range pairs {
+		if p.Seeds == 0 {
 			continue
 		}
-		out = append(out, result{Engine: r.Engine, Object: r.Object, Op: r.Op, N: r.N,
-			Ns: pair(p.Ns, r.Ns), Bytes: pair(p.Bytes, r.Bytes), Allocs: pair(p.Allocs, r.Allocs), Cycles: pair(p.Cycles, r.Cycles), Instrs: pair(p.Instrs, r.Instrs)})
+		out = append(out, result{Engine: l.Engine, Object: l.Object, Op: l.Op, N: p.Seeds,
+			Ns: pair(p.Base.Ns, p.Head.Ns, p.Ratio.Ns, p.Seeds), Bytes: pair(p.Base.Bytes, p.Head.Bytes, p.Ratio.Bytes, p.Seeds),
+			Allocs: pair(p.Base.Allocs, p.Head.Allocs, p.Ratio.Allocs, p.Seeds), Cycles: pair(p.Base.Cycles, p.Head.Cycles, p.Ratio.Cycles, p.Seeds),
+			Instrs: pair(p.Base.Instrs, p.Head.Instrs, p.Ratio.Instrs, p.Seeds)})
 	}
+	sort.Slice(out, func(i, j int) bool {
+		return leafLess(out[i].Object, out[i].Op, out[i].Engine, out[j].Object, out[j].Op, out[j].Engine)
+	})
 	return out
 }
 
@@ -730,6 +786,11 @@ type opView struct {
 	Trends     map[string]trendFit
 	History    []opHistoryRow
 	Noise      map[string]float64
+	// Shared holds, per head commit of the main branch and engine, the
+	// operation's values for the history chart and the trends: the
+	// commits differ in them by their changes over shared layout seeds
+	// (chainValues), not by the layouts their jobs happened to run.
+	Shared map[string]map[string]metricSet
 }
 
 type opHistoryRow struct {
@@ -775,17 +836,54 @@ func (w *webServer) opView(object, op string, limit int, refs []result) (opView,
 	for _, id := range order {
 		v.History = append(v.History, *byJob[id])
 	}
+	// The head commits of the main branch, oldest first, each at its
+	// first job.
+	type headCommit struct {
+		sha, subject, harness string
+		at                    time.Time
+	}
+	var heads []headCommit
+	listed := map[string]bool{}
+	for i := len(v.History) - 1; i >= 0; i-- {
+		j := v.History[i].Job
+		if j.Branch != w.cfg.mainBranch || j.Finished == nil || j.Kind == kindNoise || listed[j.HeadSHA] {
+			continue
+		}
+		listed[j.HeadSHA] = true
+		heads = append(heads, headCommit{j.HeadSHA, j.Subject, j.Harness, *j.Finished})
+	}
+	v.Shared = make(map[string]map[string]metricSet, len(heads))
+	seeds := make([]map[leaf][]seedValue, len(heads))
+	for i, h := range heads {
+		rows, err := w.db.seedRows(`subject = ? AND harness = ? AND sha = ? AND object = ? AND op = ?`, h.subject, h.harness, h.sha, object, op)
+		if err != nil {
+			continue
+		}
+		seeds[i] = make(map[leaf][]seedValue, 4)
+		for _, r := range rows {
+			seeds[i][r.Leaf] = append(seeds[i][r.Leaf], r.seedValue)
+		}
+	}
+	per := make([][]seedValue, len(heads))
 	for _, e := range v.Engines {
+		l := leaf{Engine: e, Object: object, Op: op}
+		for i := range heads {
+			per[i] = seeds[i][l]
+		}
+		values, ok := chainValues(per)
 		var ts []time.Time
 		var vals []float64
-		for i := len(v.History) - 1; i >= 0; i-- {
-			row := v.History[i]
-			if row.Job.Branch != w.cfg.mainBranch || row.Job.Finished == nil || row.Job.Kind == kindNoise {
+		for i, h := range heads {
+			if !ok[i] {
 				continue
 			}
-			if r, ok := row.Results[e]; ok {
-				ts = append(ts, *row.Job.Finished)
-				vals = append(vals, r.Ns.Head)
+			if v.Shared[h.sha] == nil {
+				v.Shared[h.sha] = make(map[string]metricSet, len(v.Engines))
+			}
+			v.Shared[h.sha][e] = values[i]
+			if values[i].Ns > 0 {
+				ts = append(ts, h.at)
+				vals = append(vals, values[i].Ns)
 			}
 		}
 		v.Trends[e] = fitTrend(ts, vals)
@@ -827,6 +925,8 @@ func (w *webServer) apiOp(rw http.ResponseWriter, req *http.Request) {
 
 // commitValues collects the most recent measured values of a commit per
 // leaf, from the newest finished job that had the commit on either side.
+// They stand for the commit alone: two commits compare over their shared
+// layout seeds (commitPairs).
 func (w *webServer) commitValues(sha string) (map[string]metricSet, *job, string, error) {
 	jobs, err := w.db.jobsWithCommit(sha)
 	if err != nil || len(jobs) == 0 {
@@ -861,6 +961,7 @@ type metricSet struct {
 
 type compareRow struct {
 	Engine, Object, Op string
+	Seeds              int // layout seeds both commits were run under; the deltas are over those
 	A, B               metricSet
 	NsDelta            float64
 	BytesDelta         float64
@@ -897,6 +998,13 @@ func (w *webServer) apiCompare(rw http.ResponseWriter, req *http.Request) {
 		aVals, aJob, aSide, _ := w.commitValues(a)
 		bVals, bJob, bSide, _ := w.commitValues(b)
 		out.AJob, out.BJob, out.ASide, out.BSide = aJob, bJob, aSide, bSide
+		// The two are compared over the layout seeds both were run under,
+		// with every run of each; an operation they share no seed of shows
+		// the values of each commit's newest job and no delta.
+		var pairs map[leaf]seedPair
+		if aJob != nil && bJob != nil && aJob.Subject == bJob.Subject && aJob.Harness == bJob.Harness {
+			pairs, _ = w.db.commitPairs(bJob.Subject, bJob.Harness, b, a)
+		}
 		for k, av := range aVals {
 			bv, ok := bVals[k]
 			if !ok {
@@ -904,20 +1012,16 @@ func (w *webServer) apiCompare(rw http.ResponseWriter, req *http.Request) {
 			}
 			parts := strings.SplitN(k, "/", 3)
 			row := compareRow{Engine: parts[0], Object: parts[1], Op: parts[2], A: av, B: bv}
-			if av.Ns > 0 {
-				row.NsDelta = (bv.Ns - av.Ns) / av.Ns * 100
-			}
-			if av.Bytes > 0 {
-				row.BytesDelta = (bv.Bytes - av.Bytes) / av.Bytes * 100
-			}
-			if av.Allocs > 0 {
-				row.AllocsDelta = (bv.Allocs - av.Allocs) / av.Allocs * 100
-			}
-			if av.Cycles > 0 {
-				row.CyclesDelta = (bv.Cycles - av.Cycles) / av.Cycles * 100
-			}
-			if av.Instrs > 0 {
-				row.InstrsDelta = (bv.Instrs - av.Instrs) / av.Instrs * 100
+			if p := pairs[leaf{Engine: row.Engine, Object: row.Object, Op: row.Op}]; p.Seeds > 0 {
+				row.Seeds, row.A, row.B = p.Seeds, p.Base, p.Head
+				delta := func(ratio float64) float64 {
+					if ratio <= 0 {
+						return 0
+					}
+					return (ratio - 1) * 100
+				}
+				row.NsDelta, row.BytesDelta, row.AllocsDelta = delta(p.Ratio.Ns), delta(p.Ratio.Bytes), delta(p.Ratio.Allocs)
+				row.CyclesDelta, row.InstrsDelta = delta(p.Ratio.Cycles), delta(p.Ratio.Instrs)
 			}
 			out.Rows = append(out.Rows, row)
 		}
