@@ -57,13 +57,13 @@
   const objName = o => `${o}${objInfo(o)}`;
   // How an engine is named on the pages. The engines of dynamic-ssz carry
   // the library's name like the others do.
-  const ENGINE_LABELS = { Codegen: 'dynamic-ssz codegen', Reflection: 'dynamic-ssz reflection', FastSSZ: 'fastssz', FastSSZv1: 'fastssz v1', FastSSZv2: 'fastssz v2', PrysmSSZ: 'prysm ssz', KaralabeSSZ: 'karalabe ssz', EthereumSSZ: 'lighthouse ssz', Grandine: 'grandine ssz', Teku: 'teku ssz', LodestarValue: 'lodestar ssz value', LodestarTree: 'lodestar ssz tree', Nimbus: 'nim-ssz', SszPP: 'sszpp' };
+  const ENGINE_LABELS = { Codegen: 'dynamic-ssz codegen', Reflection: 'dynamic-ssz reflection', FastSSZ: 'fastssz', FastSSZv1: 'fastssz v1', FastSSZv2: 'fastssz v2', PrysmSSZ: 'prysm ssz', KaralabeSSZ: 'karalabe ssz', EthereumSSZ: 'lighthouse ssz', Grandine: 'grandine ssz', Teku: 'teku ssz', LodestarValue: 'lodestar ssz value', LodestarTree: 'lodestar ssz tree', Nimbus: 'nim-ssz', SszPP: 'sszpp', LodestarZigValue: 'lodestar zig ssz value', LodestarZigTree: 'lodestar zig ssz tree' };
   // The language of an engine and of a library, shown as a mark before the
   // name on the pages (the marks are the simple-icons ones under
   // ui/vendor/icons, drawn in the text colour through a CSS mask).
-  const ENGINE_LANG = { EthereumSSZ: 'rust', Grandine: 'rust', Teku: 'java', LodestarValue: 'typescript', LodestarTree: 'typescript', Nimbus: 'nim', SszPP: 'cplusplus' };
-  const SUBJECT_LANG = { 'lighthouse-ssz': 'rust', 'grandine-ssz': 'rust', 'teku-ssz': 'java', 'lodestar-ssz': 'typescript', 'nim-ssz': 'nim', sszpp: 'cplusplus' };
-  const LANG_NAMES = { go: 'Go', rust: 'Rust', java: 'Java', typescript: 'TypeScript', nim: 'Nim', cplusplus: 'C++' };
+  const ENGINE_LANG = { EthereumSSZ: 'rust', Grandine: 'rust', Teku: 'java', LodestarValue: 'typescript', LodestarTree: 'typescript', Nimbus: 'nim', SszPP: 'cplusplus', LodestarZigValue: 'zig', LodestarZigTree: 'zig' };
+  const SUBJECT_LANG = { 'lighthouse-ssz': 'rust', 'grandine-ssz': 'rust', 'teku-ssz': 'java', 'lodestar-ssz': 'typescript', 'nim-ssz': 'nim', sszpp: 'cplusplus', 'lodestar-zig-ssz': 'zig' };
+  const LANG_NAMES = { go: 'Go', rust: 'Rust', java: 'Java', typescript: 'TypeScript', nim: 'Nim', cplusplus: 'C++', zig: 'Zig' };
   const langMark = lang => `<i class="lang" style="--icon:url(/ui/vendor/icons/${lang || 'go'}.svg)" title="${LANG_NAMES[lang || 'go']}"></i>`;
   // An engine named *Async is its parent engine hashing with background
   // workers. The harness runs it as an engine of its own; the pages show
@@ -77,7 +77,7 @@
   // engHTML is the name with the language mark, for the pages' HTML (the
   // charts, tabs and titles take the plain name).
   const engHTML = e => langMark(ENGINE_LANG[baseEngine(e)]) + esc(engName(e));
-  const ENGINES = ['Codegen', 'Reflection', 'CodegenAsync', 'ReflectionAsync', 'FastSSZ', 'FastSSZv1', 'FastSSZv2', 'PrysmSSZ', 'KaralabeSSZ', 'KaralabeSSZAsync', 'EthereumSSZ', 'Grandine', 'Teku', 'LodestarValue', 'LodestarTree', 'Nimbus', 'SszPP', 'SszPPAsync'];
+  const ENGINES = ['Codegen', 'Reflection', 'CodegenAsync', 'ReflectionAsync', 'FastSSZ', 'FastSSZv1', 'FastSSZv2', 'PrysmSSZ', 'KaralabeSSZ', 'KaralabeSSZAsync', 'EthereumSSZ', 'Grandine', 'Teku', 'LodestarValue', 'LodestarTree', 'Nimbus', 'SszPP', 'SszPPAsync', 'LodestarZigValue', 'LodestarZigTree', 'LodestarZigTreeAsync'];
   const COLORS = ['#2f5fd1', '#d97706', '#7c3aed', '#0f9d8a', '#6b7280', '#db2777'];
   const METRICS = {
     ns: { key: 'Ns', label: 'Time', unit: 'per op', fmt: fmtNs },
@@ -1236,7 +1236,7 @@
   ];
   const OV_PAYLOADS = [['State', 'Beacon state'], ['Block', 'Block at its limits'], ['Blocks', '32 mainnet blocks'], ['Envelope', 'Payload envelope'], ['MinState', 'State, minimal preset'], ['MinBlock', 'Block, minimal preset']];
   const OV_METRICS = [['ns', 'Time'], ['cycles', 'Cycles'], ['instrs', 'Instructions'], ['bytes', 'Memory'], ['allocs', 'Allocations']];
-  const OV_LANGS = ['go', 'rust', 'nim', 'cplusplus', 'java', 'typescript'];
+  const OV_LANGS = ['go', 'rust', 'nim', 'cplusplus', 'zig', 'java', 'typescript'];
   const stored = (k, def) => localStorage.getItem(k) || def;
   let ovFork = stored('ovFork', 'Fulu'), ovPayload = stored('ovPayload', 'Block'), ovMetric = stored('ovMetric', 'ns');
   let ovVariant = {};

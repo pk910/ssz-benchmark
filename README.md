@@ -346,14 +346,16 @@ measures its head, and its base when it has one.
 | nim-ssz (nim-ssz-serialization, Nim) | adapter `baselines/nimssz` through benchwrap | | | `master` |
 | grandine-ssz (Grandine's ssz crate, Rust) | adapter `baselines/grandinessz` through benchwrap | | latest `x.y.z` tag | `develop`, gated: the newest commit touching `ssz`, `ssz_derive` or `hashing` |
 | sszpp (C++) | adapter `baselines/sszpp` through benchwrap | | | `main` |
+| lodestar-zig-ssz (Lodestar's ssz module, Zig) | adapter `baselines/lodestarzig` through benchwrap | | latest `vX.Y.Z` tag | `unstable`, gated: the newest commit touching `src/ssz`, `src/hashing`, `src/persistent_merkle_tree` or `src/bit_array` |
 
 - Targets are resolved from the mirror for the mirrored library on every
   tick, and with `git ls-remote` (and Prysm's go.mod) every 15 minutes
   (`-target-poll`) for the others. A commit a target points to that has
   no job with the current harness version gets one, ahead of the queue.
-  A library kept in a client's repository (Teku, Grandine) has a path
-  gate: its branch target is the newest commit that touched the
-  directories the adapter builds, and its repository page lists those
+  A library kept in a client's repository (Teku, Grandine, Lodestar's
+  Zig module) has a path gate: its branch target is the newest commit
+  that touched the directories the adapter builds, and its repository
+  page lists those
   commits only. `curl -X POST localhost/admin/queue -d kind=history -d
   subject=<library> -d count=8 -d priority=-1` queues the newest commits
   of a library's branch (through the gate) that have no job yet.

@@ -196,7 +196,7 @@ var engineLabels = map[string]string{
 	"Codegen": "dynamic-ssz codegen", "Reflection": "dynamic-ssz reflection", "FastSSZ": "fastssz", "FastSSZv1": "fastssz v1",
 	"FastSSZv2": "fastssz v2", "PrysmSSZ": "prysm ssz", "KaralabeSSZ": "karalabe ssz", "EthereumSSZ": "lighthouse ssz",
 	"Grandine": "grandine ssz", "Teku": "teku ssz", "LodestarValue": "lodestar ssz value", "LodestarTree": "lodestar ssz tree",
-	"Nimbus": "nim-ssz", "SszPP": "sszpp",
+	"Nimbus": "nim-ssz", "SszPP": "sszpp", "LodestarZigValue": "lodestar zig ssz value", "LodestarZigTree": "lodestar zig ssz tree",
 }
 
 func engineLabel(engine string) string {

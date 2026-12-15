@@ -37,6 +37,7 @@ var svgEngines = []svgEngine{
 	{"Grandine", "grandine ssz (Rust)"},
 	{"Nimbus", "nim-ssz (Nim)"},
 	{"SszPP", "sszpp (C++)"},
+	{"LodestarZigValue", "lodestar ssz (Zig)"},
 }
 
 var svgPanels = []struct{ title, op string }{

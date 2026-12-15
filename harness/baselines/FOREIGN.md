@@ -99,8 +99,9 @@ stream writer into a sink kept across iterations, when it has one: Teku's
 SszOutputStreamWriter, nim-ssz-serialization's SszWriter), `HashTreeRoot`,
 `GetTree` (a decoded value built into its merkle tree, with the root of
 that tree, when the library has a call from a value to its tree:
-@chainsafe/ssz's toViewDU; a library whose decoded object is the tree
-has no such operation, its HashTreeRoot is that work). An operation the
+@chainsafe/ssz's toViewDU, tree.fromValue of Lodestar's Zig module; a
+library whose decoded object is the tree has no such operation, its
+HashTreeRoot is that work). An operation the
 library has no call for is left out, not imitated with a call of the
 adapter's own. HashTreeRoot is bare
 hashing in every library: nothing cached from an earlier hash may be
@@ -112,8 +113,9 @@ representation, when there is one, needs no such preparation.
 
 Engine names are fixed per library (one more per representation):
 `EthereumSSZ`, `Grandine`, `Teku`, `LodestarValue`, `LodestarTree`,
-`Nimbus`, `SszPP`. A library that can hash on several threads has one
-more, its name with `Async` (`SszPPAsync`), with `HashTreeRoot` alone:
+`Nimbus`, `SszPP`, `LodestarZigValue`, `LodestarZigTree`. A library that
+can hash on several threads has one more, its name with `Async`
+(`SszPPAsync`, `LodestarZigTreeAsync`), with `HashTreeRoot` alone:
 the same call with as many threads as `BENCH_PARALLEL_CPUS` names cpus,
 on those cpus and no others. The wrapper pins the measuring thread to
 one cpu, and the threads a library starts inherit the affinity of the
@@ -127,7 +129,9 @@ the launcher's leaves (no message).
 Generated from `types/<fork>/types.go` by `convert_foreign.py <dialect>`
 with the spec files of both presets, one module per preset, so that
 the mainnet and the minimal objects use types with the preset's sizes and
-limits. A dialect is a module `convert_<dialect>.py` next to it with
+limits. A library whose build has no code generator of its own (a Zig module,
+its types composed at compile time) takes the generated definitions the
+same way. A dialect is a module `convert_<dialect>.py` next to it with
 `emit(aliases, structs, order, keep, presets) -> str`, built on `shape()`
 (the SSZ shape of a field: levels of vector/list/progressive list over a
 base of uint/bool/bytes/struct/bitvector/bitlist/progressive bitlist/u256).

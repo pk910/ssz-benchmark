@@ -106,6 +106,11 @@ var subjects = []subject{
 		Targets: []target{{Name: targetRelease, TagMatch: `^\d+\.\d+\.\d+$`}, {Name: targetMaster, Branch: "develop"}}},
 	{Name: "sszpp", Repo: "https://github.com/OffchainLabs/sszpp", Adapter: "sszpp", Exec: true,
 		Targets: []target{{Name: targetMaster, Branch: "main"}}},
+	// Lodestar's Zig ssz module lives in the client's repository, with the
+	// hashing and the merkle tree it is built on.
+	{Name: "lodestar-zig-ssz", Repo: "https://github.com/ChainSafe/lodestar", Adapter: "lodestarzig", Exec: true,
+		Paths:   []string{"src/ssz", "src/hashing", "src/persistent_merkle_tree", "src/bit_array"},
+		Targets: []target{{Name: targetRelease, TagMatch: semverTag}, {Name: targetMaster, Branch: "unstable"}}},
 }
 
 func subjectByName(name string) *subject {
