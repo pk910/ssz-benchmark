@@ -7,17 +7,17 @@
 //! Two engines, the library's two representations of an object:
 //!
 //!   LodestarZigValue  the value: a struct of the type's fields.
-//!                     Unmarshal (deserializeFromBytes into a fresh
-//!                     value), SizeSSZ (serializedSize), Marshal (a new
-//!                     buffer, serializeIntoBytes), MarshalTo (the same
+//!                     Unmarshal (bytes.toValue into a fresh value),
+//!                     SizeSSZ (value.serializedSize), Marshal (a new
+//!                     buffer, value.toBytes), MarshalTo (the same
 //!                     into a buffer kept across iterations),
-//!                     HashTreeRoot (hashTreeRoot of the value) and
+//!                     HashTreeRoot (value.hashTreeRoot) and
 //!                     GetTree (tree.fromValue into a node pool, with the
 //!                     root of that tree).
 //!   LodestarZigTree   the tree: nodes of a persistent merkle tree in a
-//!                     pool. Unmarshal (tree.deserializeFromBytes),
-//!                     SizeSSZ, Marshal and MarshalTo (tree.serializedSize
-//!                     and tree.serializeIntoBytes) and HashTreeRoot
+//!                     pool. Unmarshal (tree.fromBytes), SizeSSZ, Marshal
+//!                     and MarshalTo (tree.serializedSize and
+//!                     tree.toBytes) and HashTreeRoot
 //!                     (getRoot). A node caches its root, so HashTreeRoot
 //!                     hashes a fresh tree per iteration, decoded with the
 //!                     counters paused.
@@ -28,6 +28,11 @@
 //! as BENCH_PARALLEL_CPUS names cpus, the measuring thread allowed on
 //! those cpus for the time of the leaf. It is offered when the variable
 //! names more than one cpu and the library has the call.
+//!
+//! The names are those of the library's layout that groups the operations
+//! by representation; a version that declares the value's operations on
+//! the type itself (deserializeFromBytes, serializeIntoBytes) is measured
+//! through those.
 //!
 //! The library has no stream reader or writer.
 //!
@@ -191,12 +196,39 @@ fn arity(comptime f: anytype) usize {
     return if (@hasField(@TypeOf(info), "params")) info.params.len else info.param_types.len;
 }
 
+/// The operations on a value of T: the library groups them under T.value,
+/// or declares them on T itself.
+fn ValueOps(comptime T: type) type {
+    return if (@hasDecl(T, "value")) T.value else T;
+}
+
+/// A value from its encoding: bytes.toValue, or deserializeFromBytes.
+inline fn valueFromBytes(comptime T: type, a: Allocator, data: []const u8, out: *T.Type) !void {
+    if (comptime @hasDecl(T, "bytes")) try T.bytes.toValue(a, data, out) else try T.deserializeFromBytes(a, data, out);
+}
+
+/// The encoding of a value: value.toBytes, or serializeIntoBytes.
+inline fn valueToBytes(comptime T: type, v: *const T.Type, out: []u8) usize {
+    return if (comptime @hasDecl(T, "value")) T.value.toBytes(v, out) else T.serializeIntoBytes(v, out);
+}
+
+/// A tree from its encoding: tree.fromBytes, or tree.deserializeFromBytes.
+inline fn treeFromBytes(comptime T: type, pool: *Node.Pool, data: []const u8) !Node.Id {
+    return if (comptime @hasDecl(T.tree, "fromBytes")) T.tree.fromBytes(pool, data) else T.tree.deserializeFromBytes(pool, data);
+}
+
+/// The encoding of a tree: tree.toBytes, or tree.serializeIntoBytes.
+inline fn treeToBytes(comptime T: type, node: Node.Id, pool: *Node.Pool, out: []u8) !usize {
+    return if (comptime @hasDecl(T.tree, "toBytes")) T.tree.toBytes(node, pool, out) else T.tree.serializeIntoBytes(node, pool, out);
+}
+
 fn rootOf(comptime T: type, comptime msg: bool, a: Allocator, v: *const T.Type, out: *[32]u8) !void {
     const M = Rooted(T, msg);
     const m: *const M.Type = if (msg) &v.Message else v;
     // The root of a variable-size type takes an allocator in the versions
     // of the library that hash through scratch memory of their own.
-    if (comptime arity(M.hashTreeRoot) == 2) try M.hashTreeRoot(m, out) else try M.hashTreeRoot(a, m, out);
+    const hashTreeRoot = ValueOps(M).hashTreeRoot;
+    if (comptime arity(hashTreeRoot) == 2) try hashTreeRoot(m, out) else try hashTreeRoot(a, m, out);
 }
 
 /// The node whose root is the object's, under the node of the object.
@@ -236,7 +268,7 @@ fn nodesPerIteration(comptime T: type, env: Env, items: []const Item) !usize {
         const before = pool.getNodesInUse();
         var fits = true;
         for (items) |it| {
-            _ = T.tree.deserializeFromBytes(&pool, it.data) catch |err| switch (err) {
+            _ = treeFromBytes(T, &pool, it.data) catch |err| switch (err) {
                 error.PoolExhausted => {
                     fits = false;
                     break;
@@ -264,22 +296,22 @@ fn Value(comptime T: type, comptime msg: bool) type {
             const v = try a.create(V);
             v.* = T.default_value;
             errdefer {
-                T.deinit(a, v);
+                ValueOps(T).deinit(a, v);
                 a.destroy(v);
             }
-            try T.deserializeFromBytes(a, data, v);
+            try valueFromBytes(T, a, data, v);
             return v;
         }
 
         fn release(a: Allocator, v: *V) void {
-            T.deinit(a, v);
+            ValueOps(T).deinit(a, v);
             a.destroy(v);
         }
 
         fn encodes(a: Allocator, v: *const V, want: []const u8) !bool {
-            const out = try a.alloc(u8, T.serializedSize(v));
+            const out = try a.alloc(u8, ValueOps(T).serializedSize(v));
             defer a.free(out);
-            return T.serializeIntoBytes(v, out) == want.len and std.mem.eql(u8, out, want);
+            return valueToBytes(T, v, out) == want.len and std.mem.eql(u8, out, want);
         }
 
         /// Decodes every item and checks it as the kit does: the
@@ -331,7 +363,7 @@ fn Value(comptime T: type, comptime msg: bool) type {
             pub fn reserve(_: *@This(), _: usize) !void {}
             pub fn iter(c: *@This()) !void {
                 var size: usize = 0;
-                for (c.decoded) |v| size += T.serializedSize(v);
+                for (c.decoded) |v| size += ValueOps(T).serializedSize(v);
                 c.size = size;
             }
             pub fn drop(_: *@This()) void {}
@@ -351,8 +383,8 @@ fn Value(comptime T: type, comptime msg: bool) type {
             }
             pub fn iter(c: *@This()) !void {
                 for (c.decoded) |v| {
-                    const out = try c.env.a.alloc(u8, T.serializedSize(v));
-                    _ = T.serializeIntoBytes(v, out);
+                    const out = try c.env.a.alloc(u8, ValueOps(T).serializedSize(v));
+                    _ = valueToBytes(T, v, out);
                     c.kept.appendAssumeCapacity(out);
                 }
             }
@@ -381,7 +413,7 @@ fn Value(comptime T: type, comptime msg: bool) type {
             pub fn reserve(_: *@This(), _: usize) !void {}
             pub fn iter(c: *@This()) !void {
                 var size: usize = 0;
-                for (c.decoded) |v| size += T.serializeIntoBytes(v, c.buf);
+                for (c.decoded) |v| size += valueToBytes(T, v, c.buf);
                 c.size = size;
             }
             pub fn drop(_: *@This()) void {}
@@ -493,14 +525,14 @@ fn Tree(comptime T: type, comptime msg: bool) type {
         fn encodes(a: Allocator, pool: *Node.Pool, node: Node.Id, want: []const u8) !bool {
             const out = try a.alloc(u8, try T.tree.serializedSize(node, pool));
             defer a.free(out);
-            return try T.tree.serializeIntoBytes(node, pool, out) == want.len and std.mem.eql(u8, out, want);
+            return try treeToBytes(T, node, pool, out) == want.len and std.mem.eql(u8, out, want);
         }
 
         /// Decodes every item into the pool and checks it: the tree
         /// encodes back to the input, its root equals the stored one.
         fn verify(env: Env, pool: *Node.Pool, items: []const Item, decoded: []Node.Id) !?[]const u8 {
             for (items, 0..) |it, i| {
-                const node = T.tree.deserializeFromBytes(pool, it.data) catch |err| return try std.fmt.allocPrint(env.gpa, "decode: {s}", .{@errorName(err)});
+                const node = treeFromBytes(T, pool, it.data) catch |err| return try std.fmt.allocPrint(env.gpa, "decode: {s}", .{@errorName(err)});
                 decoded[i] = node;
                 if (!try encodes(env.a, pool, node, it.data)) return "decoded tree does not encode back to the input";
                 const root = (try rootNode(T, msg, node, pool)).getRoot(pool);
@@ -521,7 +553,7 @@ fn Tree(comptime T: type, comptime msg: bool) type {
                 try c.kept.ensureTotalCapacity(c.env.gpa, n * c.items.len);
             }
             pub fn iter(c: *@This()) !void {
-                for (c.items) |it| c.kept.appendAssumeCapacity(try T.tree.deserializeFromBytes(c.pool, it.data));
+                for (c.items) |it| c.kept.appendAssumeCapacity(try treeFromBytes(T, c.pool, it.data));
             }
             pub fn drop(c: *@This()) void {
                 for (c.kept.items) |node| c.pool.unref(node);
@@ -571,7 +603,7 @@ fn Tree(comptime T: type, comptime msg: bool) type {
                 for (c.decoded) |node| {
                     const out = try c.env.a.alloc(u8, try T.tree.serializedSize(node, c.pool));
                     c.kept.appendAssumeCapacity(out);
-                    _ = try T.tree.serializeIntoBytes(node, c.pool, out);
+                    _ = try treeToBytes(T, node, c.pool, out);
                 }
             }
             pub fn drop(c: *@This()) void {
@@ -598,7 +630,7 @@ fn Tree(comptime T: type, comptime msg: bool) type {
             pub fn reserve(_: *@This(), _: usize) !void {}
             pub fn iter(c: *@This()) !void {
                 var size: usize = 0;
-                for (c.decoded) |node| size += try T.tree.serializeIntoBytes(node, c.pool, c.buf);
+                for (c.decoded) |node| size += try treeToBytes(T, node, c.pool, c.buf);
                 c.size = size;
             }
             pub fn drop(_: *@This()) void {}
@@ -625,7 +657,7 @@ fn Tree(comptime T: type, comptime msg: bool) type {
             pub fn reserve(_: *@This(), _: usize) !void {}
             pub fn prepare(c: *@This()) !void {
                 for (c.items, 0..) |it, i| {
-                    c.fresh[i] = try T.tree.deserializeFromBytes(c.pool, it.data);
+                    c.fresh[i] = try treeFromBytes(T, c.pool, it.data);
                     c.held = i + 1;
                     c.rooted[i] = try rootNode(T, msg, c.fresh[i], c.pool);
                 }
